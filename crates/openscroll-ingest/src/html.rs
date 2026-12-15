@@ -15,6 +15,13 @@ use lol_html::{HtmlRewriter, Settings, doc_text, element, end_tag};
 /// newlines remain ordinary whitespace and are collapsed to single spaces.
 const BLOCK_BREAK: char = '\u{001E}';
 
+/// Hard per-script cap for captured JSON-LD payloads.
+const MAX_JSON_LD_BYTES: usize = 256 * 1024;
+
+/// Maximum character length for conservative leading/trailing boilerplate
+/// stripping. Genuine reporting paragraphs above this length are never dropped.
+const MAX_CLEANUP_LINE_CHARS: usize = 140;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedPage {
     pub title: Option<String>,
@@ -81,7 +88,9 @@ impl HtmlExtractor {
                     document_content_handlers: vec![doc_text!(move |chunk: &mut TextChunk| {
                         let text = chunk.as_str();
                         let mut s = state_text.borrow_mut();
-                        if counters_text.title_depth.get() > 0 {
+                        if counters_text.json_ld_depth.get() > 0 {
+                            s.append_json_ld(counters_text.json_ld_seq.get(), text);
+                        } else if counters_text.title_depth.get() > 0 {
                             s.title.push_str(text);
                         } else if counters_text.skip_depth.get() == 0 {
                             if counters_text.article_depth.get() > 0 {
@@ -105,7 +114,7 @@ impl HtmlExtractor {
                 .map_err(|e| HtmlExtractError::Rewriting(e.to_string()))?;
         }
 
-        let page = state.borrow().finish();
+        let page = state.borrow_mut().finalize();
         Ok(page)
     }
 }
@@ -114,6 +123,8 @@ struct Counters {
     skip_depth: Cell<u32>,
     article_depth: Cell<u32>,
     title_depth: Cell<u32>,
+    json_ld_depth: Cell<usize>,
+    json_ld_seq: Cell<usize>,
 }
 
 impl Counters {
@@ -122,6 +133,8 @@ impl Counters {
             skip_depth: Cell::new(0),
             article_depth: Cell::new(0),
             title_depth: Cell::new(0),
+            json_ld_depth: Cell::new(0),
+            json_ld_seq: Cell::new(0),
         }
     }
 }
@@ -132,10 +145,14 @@ struct ExtractorState<'bump> {
     og_title: Option<&'bump str>,
     canonical_url: Option<&'bump str>,
     published_time: Option<&'bump str>,
+    time_datetime: Option<&'bump str>,
     article_text: BumpString<'bump>,
     fallback_text: BumpString<'bump>,
     article_citations: BumpVec<'bump, &'bump str>,
     fallback_citations: BumpVec<'bump, &'bump str>,
+    json_ld_blocks: BumpVec<'bump, BumpString<'bump>>,
+    json_ld_buffer: BumpString<'bump>,
+    json_ld_seq: usize,
 }
 
 impl<'bump> ExtractorState<'bump> {
@@ -146,10 +163,14 @@ impl<'bump> ExtractorState<'bump> {
             og_title: None,
             canonical_url: None,
             published_time: None,
+            time_datetime: None,
             article_text: BumpString::new_in(bump),
             fallback_text: BumpString::new_in(bump),
             article_citations: BumpVec::new_in(bump),
             fallback_citations: BumpVec::new_in(bump),
+            json_ld_blocks: BumpVec::new_in(bump),
+            json_ld_buffer: BumpString::new_in(bump),
+            json_ld_seq: 0,
         }
     }
 
@@ -158,7 +179,45 @@ impl<'bump> ExtractorState<'bump> {
         stored
     }
 
-    fn finish(&self) -> ExtractedPage {
+    fn append_json_ld(&mut self, seq: usize, text: &str) {
+        if self.json_ld_seq != seq {
+            self.flush_json_ld();
+            self.json_ld_seq = seq;
+        }
+        let remaining = MAX_JSON_LD_BYTES.saturating_sub(self.json_ld_buffer.len());
+        if remaining == 0 || text.is_empty() {
+            return;
+        }
+        if text.len() <= remaining {
+            self.json_ld_buffer.push_str(text);
+        } else {
+            let mut end = remaining;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.json_ld_buffer.push_str(&text[..end]);
+        }
+    }
+
+    fn flush_json_ld(&mut self) {
+        if self.json_ld_buffer.is_empty() {
+            return;
+        }
+        let mut completed = BumpString::new_in(self.bump);
+        std::mem::swap(&mut self.json_ld_buffer, &mut completed);
+        self.json_ld_blocks.push(completed);
+    }
+
+    fn finalize(&mut self) -> ExtractedPage {
+        self.flush_json_ld();
+
+        let JsonLdArticleData {
+            article_body: json_body,
+            headline: json_headline,
+            canonical_url: json_canonical,
+            date_published: json_date,
+        } = parse_json_ld_blocks(&self.json_ld_blocks);
+
         let title = self
             .og_title
             .map(normalize_inline)
@@ -166,16 +225,27 @@ impl<'bump> ExtractorState<'bump> {
             .or_else(|| {
                 let t = normalize_inline(&self.title);
                 (!t.is_empty()).then_some(t)
-            });
+            })
+            .or(json_headline);
 
-        let article_body = normalize_flow(&self.article_text);
-        let use_article = !article_body.is_empty();
-        let body_text = if use_article {
-            article_body
+        let article_body = clean_extracted_body(&normalize_flow(&self.article_text));
+        let fallback_body = clean_extracted_body(&normalize_flow(&self.fallback_text));
+        let json_body = json_body.unwrap_or_default();
+
+        let article_len = article_body.chars().count();
+        let json_len = json_body.chars().count();
+
+        let (body_text, use_article_citations) = if article_len >= 200 {
+            (article_body, true)
+        } else if json_len > 0 && json_len > article_len {
+            (json_body, article_len > 0)
+        } else if !article_body.is_empty() {
+            (article_body, true)
         } else {
-            normalize_flow(&self.fallback_text)
+            (fallback_body, false)
         };
-        let citation_source = if use_article {
+
+        let citation_source = if use_article_citations {
             &self.article_citations
         } else {
             &self.fallback_citations
@@ -187,8 +257,15 @@ impl<'bump> ExtractorState<'bump> {
 
         ExtractedPage {
             title,
-            canonical_url: self.canonical_url.map(str::to_string),
-            published_time: self.published_time.map(str::to_string),
+            canonical_url: self
+                .canonical_url
+                .map(str::to_string)
+                .or(json_canonical),
+            published_time: self
+                .published_time
+                .map(str::to_string)
+                .or_else(|| self.time_datetime.map(str::to_string))
+                .or(json_date),
             body_text,
             citations,
         }
@@ -211,6 +288,25 @@ fn process_element<'bump>(
             .is_ok()
         {
             counters.title_depth.set(counters.title_depth.get() + 1);
+        }
+    }
+
+    if tag == "script" && is_json_ld_script(el) {
+        let c = Rc::clone(counters);
+        if el
+            .on_end_tag(end_tag!(move |_| {
+                c.json_ld_depth
+                    .set(c.json_ld_depth.get().saturating_sub(1));
+                Ok(())
+            }))
+            .is_ok()
+        {
+            counters
+                .json_ld_depth
+                .set(counters.json_ld_depth.get().saturating_add(1));
+            counters
+                .json_ld_seq
+                .set(counters.json_ld_seq.get().saturating_add(1));
         }
     }
 
@@ -262,6 +358,18 @@ fn process_element<'bump>(
                     let stored = s.intern(value);
                     s.canonical_url = Some(stored);
                 }
+            }
+        }
+    } else if tag == "time"
+        && let Some(datetime) = el.get_attribute("datetime")
+    {
+        let decoded = decode_entities(&datetime);
+        let value = decoded.trim();
+        if !value.is_empty() {
+            let mut s = state.borrow_mut();
+            if s.time_datetime.is_none() {
+                let stored = s.intern(value);
+                s.time_datetime = Some(stored);
             }
         }
     }
@@ -362,6 +470,509 @@ fn process_element<'bump>(
     Ok(())
 }
 
+fn is_json_ld_script(el: &Element<'_, '_>) -> bool {
+    let Some(raw_type) = el.get_attribute("type") else {
+        return false;
+    };
+    let mime = raw_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    mime.eq_ignore_ascii_case("application/ld+json")
+}
+
+#[derive(Default)]
+struct JsonLdArticleData {
+    article_body: Option<String>,
+    headline: Option<String>,
+    canonical_url: Option<String>,
+    date_published: Option<String>,
+}
+
+fn parse_json_ld_blocks(blocks: &[BumpString<'_>]) -> JsonLdArticleData {
+    let mut data = JsonLdArticleData::default();
+    for block in blocks {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(block.as_str()) else {
+            continue;
+        };
+        collect_json_ld_articles(&value, &mut data);
+    }
+    data
+}
+
+fn collect_json_ld_articles(value: &serde_json::Value, data: &mut JsonLdArticleData) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_ld_articles(item, data);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if is_json_ld_article_node(map) {
+                apply_json_ld_article(map, data);
+            }
+            for child in map.values() {
+                if matches!(
+                    child,
+                    serde_json::Value::Array(_) | serde_json::Value::Object(_)
+                ) {
+                    collect_json_ld_articles(child, data);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_json_ld_article_node(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    map.get("@type").is_some_and(json_ld_type_matches)
+}
+
+fn json_ld_type_matches(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(ty) => is_json_ld_article_type(ty),
+        serde_json::Value::Array(types) => types
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .any(is_json_ld_article_type),
+        _ => false,
+    }
+}
+
+fn is_json_ld_article_type(raw: &str) -> bool {
+    const ARTICLE_TYPES: &[&str] = &[
+        "NewsArticle",
+        "ReportageNewsArticle",
+        "AnalysisNewsArticle",
+        "OpinionNewsArticle",
+        "Article",
+    ];
+    let ty = strip_schema_type_prefix(raw.trim());
+    ARTICLE_TYPES
+        .iter()
+        .any(|candidate| ty.eq_ignore_ascii_case(candidate))
+}
+
+fn strip_schema_type_prefix(ty: &str) -> &str {
+    for prefix in ["https://schema.org/", "http://schema.org/", "schema:"] {
+        if ty
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
+            return &ty[prefix.len()..];
+        }
+    }
+    ty
+}
+
+fn apply_json_ld_article(
+    map: &serde_json::Map<String, serde_json::Value>,
+    data: &mut JsonLdArticleData,
+) {
+    if let Some(body) = map
+        .get("articleBody")
+        .and_then(serde_json::Value::as_str)
+    {
+        let cleaned = clean_extracted_body(&clean_json_ld_body(body));
+        if !cleaned.is_empty()
+            && data
+                .article_body
+                .as_ref()
+                .is_none_or(|current| cleaned.chars().count() > current.chars().count())
+        {
+            data.article_body = Some(cleaned);
+        }
+    }
+    if data.headline.is_none() {
+        data.headline = map
+            .get("headline")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| map.get("title").and_then(serde_json::Value::as_str))
+            .map(clean_json_ld_inline)
+            .filter(|value| !value.is_empty());
+    }
+    if data.date_published.is_none() {
+        data.date_published = map
+            .get("datePublished")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                map.get("published_time")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+    }
+    if data.canonical_url.is_none()
+        && let Some(raw_url) = map
+            .get("mainEntityOfPage")
+            .and_then(json_ld_main_entity_url)
+    {
+        let decoded = decode_entities(raw_url);
+        let value = decoded.trim();
+        if !value.is_empty() {
+            data.canonical_url = Some(value.to_string());
+        }
+    }
+}
+
+fn json_ld_main_entity_url(value: &serde_json::Value) -> Option<&str> {
+    match value {
+        serde_json::Value::String(url) => {
+            let trimmed = url.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        serde_json::Value::Object(map) => map
+            .get("@id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty()),
+        _ => None,
+    }
+}
+
+fn clean_json_ld_inline(raw: &str) -> String {
+    let decoded = decode_entities(raw);
+    let stripped = strip_html_tags(&decoded, false);
+    collapse_inline(&stripped)
+}
+
+fn clean_json_ld_body(raw: &str) -> String {
+    let decoded = decode_entities(raw);
+    let stripped = strip_html_tags(&decoded, true);
+    normalize_json_ld_flow(&stripped)
+}
+
+fn strip_html_tags(input: &str, block_breaks: bool) -> Cow<'_, str> {
+    if !input.contains('<') {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && let Some((next, is_block)) = parse_html_tag(input, i)
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[last..i]);
+            if block_breaks && is_block {
+                buf.push(BLOCK_BREAK);
+            } else {
+                buf.push(' ');
+            }
+            last = next;
+            i = next;
+            continue;
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
+}
+
+fn parse_html_tag(input: &str, start: usize) -> Option<(usize, bool)> {
+    let bytes = input.as_bytes();
+    let mut i = start + 1;
+    if i < bytes.len() && bytes[i] == b'/' {
+        i += 1;
+    }
+    if i >= bytes.len() || !bytes[i].is_ascii_alphabetic() {
+        return None;
+    }
+    let name_start = i;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b':')
+    {
+        i += 1;
+    }
+    let is_block = is_json_ld_block_tag(&input[name_start..i]);
+    let mut j = i;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'>' => return Some((j + 1, is_block)),
+            b'<' => return None,
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+fn is_json_ld_block_tag(tag: &str) -> bool {
+    const BLOCK_TAGS: &[&str] = &[
+        "p",
+        "br",
+        "div",
+        "li",
+        "ul",
+        "ol",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "blockquote",
+        "section",
+        "article",
+        "figcaption",
+        "figure",
+        "table",
+        "tr",
+        "pre",
+    ];
+    BLOCK_TAGS
+        .iter()
+        .any(|candidate| tag.eq_ignore_ascii_case(candidate))
+}
+
+fn normalize_json_ld_flow(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut current = String::new();
+    let mut pending_space = false;
+    let mut newline_run = 0usize;
+
+    for ch in input.chars() {
+        if ch == BLOCK_BREAK {
+            flush_paragraph(&mut current, &mut out);
+            pending_space = false;
+            newline_run = 0;
+        } else if ch == '\n' || ch == '\r' {
+            newline_run += 1;
+            if newline_run >= 2 {
+                flush_paragraph(&mut current, &mut out);
+                pending_space = false;
+            } else if !current.is_empty() {
+                pending_space = true;
+            }
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            newline_run = 0;
+            if pending_space && !current.is_empty() {
+                current.push(' ');
+            }
+            pending_space = false;
+            current.push(ch);
+        }
+    }
+    flush_paragraph(&mut current, &mut out);
+    out
+}
+
+fn clean_extracted_body(raw: &str) -> String {
+    let paragraphs: Vec<&str> = raw
+        .split('\n')
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if paragraphs.is_empty() {
+        return String::new();
+    }
+
+    let mut start = 0usize;
+    while start < paragraphs.len() && is_leading_boilerplate_line(paragraphs[start]) {
+        start += 1;
+    }
+    let mut end = paragraphs.len();
+    while end > start && is_trailing_boilerplate_line(paragraphs[end - 1]) {
+        end -= 1;
+    }
+    if start >= end {
+        return String::new();
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    for (index, line) in paragraphs[start..end].iter().enumerate() {
+        if index > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn is_leading_boilerplate_line(line: &str) -> bool {
+    if line.chars().count() > MAX_CLEANUP_LINE_CHARS {
+        return false;
+    }
+    is_breadcrumb_line(line) || is_all_caps_banner(line) || is_leading_metadata_line(line)
+}
+
+fn is_breadcrumb_line(line: &str) -> bool {
+    if line.chars().count() > MAX_CLEANUP_LINE_CHARS || line.contains("://") {
+        return false;
+    }
+    let ends_sentence = line.ends_with('.') || line.ends_with('!') || line.ends_with('?');
+    for separator in ['»', '›'] {
+        if line.contains(separator) {
+            let segments = line
+                .split(separator)
+                .map(str::trim)
+                .filter(|segment| !segment.is_empty())
+                .count();
+            if segments >= 2 && !ends_sentence {
+                return true;
+            }
+        }
+    }
+    for separator in ['/', '|', '>'] {
+        if !line.contains(separator) {
+            continue;
+        }
+        let segments: Vec<&str> = line
+            .split(separator)
+            .map(str::trim)
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        if segments.len() < 2 {
+            continue;
+        }
+        let first = segments[0];
+        let known_start = ["home", "news", "homepage", "you are here"]
+            .iter()
+            .any(|candidate| first.eq_ignore_ascii_case(candidate));
+        if known_start {
+            return true;
+        }
+        if segments.len() >= 3 && !ends_sentence {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_all_caps_banner(line: &str) -> bool {
+    if line.chars().count() > MAX_CLEANUP_LINE_CHARS {
+        return false;
+    }
+    if line.ends_with('.') || line.ends_with('!') || line.ends_with('?') {
+        return false;
+    }
+    let mut has_uppercase = false;
+    for ch in line.chars() {
+        if ch.is_lowercase() {
+            return false;
+        }
+        if ch.is_uppercase() {
+            has_uppercase = true;
+        }
+    }
+    has_uppercase
+}
+
+fn is_leading_metadata_line(line: &str) -> bool {
+    if line.chars().count() > MAX_CLEANUP_LINE_CHARS {
+        return false;
+    }
+    if starts_with_keyword_ignore_ascii_case(line, "updated:")
+        || starts_with_keyword_ignore_ascii_case(line, "published:")
+        || starts_with_keyword_ignore_ascii_case(line, "written by")
+        || starts_with_keyword_ignore_ascii_case(line, "follow us on")
+        || starts_with_keyword_ignore_ascii_case(line, "read more:")
+        || starts_with_keyword_ignore_ascii_case(line, "also read:")
+    {
+        return true;
+    }
+    if starts_with_ignore_ascii_case(line, "by ") {
+        let rest = line[3..].trim_start();
+        if rest.is_empty()
+            || line.ends_with('.')
+            || line.ends_with('!')
+            || line.ends_with('?')
+        {
+            return false;
+        }
+        if rest.chars().next().is_some_and(char::is_alphabetic) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_trailing_boilerplate_line(line: &str) -> bool {
+    if line.chars().count() > MAX_CLEANUP_LINE_CHARS {
+        return false;
+    }
+    if line.contains('©')
+        || starts_with_keyword_ignore_ascii_case(line, "copyright")
+        || contains_ignore_ascii_case(line, "all rights reserved")
+    {
+        return true;
+    }
+    const TRAILING_PREFIXES: &[&str] = &[
+        "subscribe",
+        "sign up",
+        "signup",
+        "newsletter",
+        "get our newsletter",
+        "join our newsletter",
+        "get the latest",
+        "stay updated",
+        "never miss",
+        "follow us on",
+        "follow us",
+        "connect with us",
+        "share this",
+        "share on",
+        "share via",
+        "share article",
+        "share:",
+        "copy link",
+        "download the app",
+        "download our app",
+        "install the app",
+        "read more:",
+        "also read:",
+        "click here",
+        "for more updates",
+        "for more news",
+    ];
+    TRAILING_PREFIXES
+        .iter()
+        .any(|prefix| starts_with_keyword_ignore_ascii_case(line, prefix))
+}
+
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn starts_with_keyword_ignore_ascii_case(line: &str, keyword: &str) -> bool {
+    if !starts_with_ignore_ascii_case(line, keyword) {
+        return false;
+    }
+    if keyword.ends_with(':') || keyword.ends_with(' ') {
+        return true;
+    }
+    line.get(keyword.len()..)
+        .and_then(|rest| rest.chars().next())
+        .is_none_or(|ch| !ch.is_alphanumeric())
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.len() > hay.len() {
+        return false;
+    }
+    hay.windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 fn is_block_tag(tag: &str) -> bool {
     matches!(
         tag,
@@ -457,6 +1068,10 @@ fn is_boilerplate_token(token: &str) -> bool {
 
 fn normalize_inline(raw: &str) -> String {
     let decoded = decode_entities(raw);
+    collapse_inline(&decoded)
+}
+
+fn collapse_inline(decoded: &str) -> String {
     let mut out = String::with_capacity(decoded.len());
     let mut pending_space = false;
     for ch in decoded.chars() {
@@ -795,5 +1410,159 @@ mod tests {
             last_arena_bytes <= first_arena_bytes.max(16 * 1024),
             "arena should be reset and reused rather than growing: first={first_arena_bytes}, last={last_arena_bytes}"
         );
+    }
+
+    #[test]
+    fn extracts_react_shell_article_body_and_metadata_from_valid_json_ld_graph() {
+        let html = r#"<!doctype html>
+        <html><head>
+          <meta charset="utf-8">
+          <script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{}}}</script>
+          <script type="application/ld+json">
+            {"@context":"https://schema.org","@type":"NewsArticle","headline":"Broken","articleBody":"truncated
+          </script>
+          <script type="APPLICATION/LD+JSON; charset=utf-8">
+            {
+              "@context": "https://schema.org",
+              "@graph": [
+                {"@type": "Organization", "name": "Daily Example"},
+                {
+                  "@type": ["schema:NewsArticle"],
+                  "headline": "Chennai &amp; Mumbai Metro <b>Expansion</b> Approved",
+                  "datePublished": "2026-12-15T08:30:00+05:30",
+                  "mainEntityOfPage": {"@id": "https://daily.example.in/story/metro"},
+                  "articleBody": "<p>The Union Cabinet on Monday approved the second phase of the metro expansion covering two new corridors.</p><p>Officials said construction will begin next quarter &amp; tenders will be issued soon.</p>"
+                }
+              ]
+            }
+          </script>
+        </head><body><div id="__next"><div id="root"></div></div></body></html>"#;
+        let mut extractor = HtmlExtractor::new();
+        let page = extractor.extract(html.as_bytes()).unwrap();
+
+        assert_eq!(
+            page.title.as_deref(),
+            Some("Chennai & Mumbai Metro Expansion Approved")
+        );
+        assert_eq!(
+            page.canonical_url.as_deref(),
+            Some("https://daily.example.in/story/metro")
+        );
+        assert_eq!(
+            page.published_time.as_deref(),
+            Some("2026-12-15T08:30:00+05:30")
+        );
+        assert_eq!(
+            page.body_text,
+            "The Union Cabinet on Monday approved the second phase of the metro expansion covering two new corridors.\n\nOfficials said construction will begin next quarter & tenders will be issued soon."
+        );
+        assert!(!page.body_text.contains("Broken"));
+        assert!(!page.body_text.contains("__NEXT_DATA__"));
+    }
+
+    #[test]
+    fn rich_article_dom_body_takes_precedence_over_json_ld_article_body() {
+        let rich_dom = "The state electricity regulator approved a new tariff schedule for industrial consumers on Monday, cutting peak-hour surcharges by six percent while keeping residential slabs unchanged for the rest of the financial year.";
+        let html = format!(
+            r#"<html><head>
+            <meta property="og:title" content="HTML Meta Title"/>
+            <meta property="article:published_time" content="2026-12-14T10:00:00+05:30"/>
+            <link rel="canonical" href="https://news.example.in/html-canonical"/>
+            <script type="application/ld+json">
+              {{
+                "@context": "https://schema.org",
+                "@type": "NewsArticle",
+                "headline": "JSON-LD Other Headline",
+                "datePublished": "2020-01-01T00:00:00Z",
+                "mainEntityOfPage": "https://jsonld.example.in/other",
+                "articleBody": "JSON-LD body should lose to the rich DOM article even though this JSON-LD paragraph is deliberately written to be longer than the short DOM article text for precedence testing."
+              }}
+            </script>
+            </head><body><article><p>{rich_dom}</p><p>Residential consumers will see no change in their monthly bills this quarter, officials confirmed.</p></article></body></html>"#
+        );
+        assert!(rich_dom.len() + 90 >= 200);
+        let mut extractor = HtmlExtractor::new();
+        let page = extractor.extract(html.as_bytes()).unwrap();
+
+        assert!(page.body_text.contains("peak-hour surcharges by six percent"));
+        assert!(page.body_text.contains("Residential consumers will see no change"));
+        assert!(!page.body_text.contains("JSON-LD body should lose"));
+        assert_eq!(page.title.as_deref(), Some("HTML Meta Title"));
+        assert_eq!(
+            page.canonical_url.as_deref(),
+            Some("https://news.example.in/html-canonical")
+        );
+        assert_eq!(
+            page.published_time.as_deref(),
+            Some("2026-12-14T10:00:00+05:30")
+        );
+    }
+
+    #[test]
+    fn strips_newsroom_breadcrumbs_bylines_and_trailing_boilerplate_only() {
+        let html = r#"<html><body><article>
+          <p>Home / India / Business</p>
+          <p>INDIA NEWS</p>
+          <p>Updated: December 15, 2026 at 08:30 AM IST</p>
+          <p>Written by News Desk</p>
+          <p>By Ananya Sharma</p>
+          <p>The finance ministry Published its quarterly review on Monday and later Updated the fiscal deficit projection after new data arrived.</p>
+          <p>Published reports said the measure will take effect from April 2027.</p>
+          <p>Updated norms for small businesses will be notified separately, the ministry said.</p>
+          <p>Updated: The ministry's full 180-page report, released alongside the budget documents, also revised the capital expenditure target for the current financial year and outlined new borrowing rules.</p>
+          <p>Subscribe to our daily newsletter for more updates.</p>
+          <p>Share this article on WhatsApp</p>
+          <p>Copyright © 2026 Daily Example. All rights reserved.</p>
+        </article></body></html>"#;
+        let mut extractor = HtmlExtractor::new();
+        let page = extractor.extract(html.as_bytes()).unwrap();
+        let body = &page.body_text;
+
+        assert!(body.contains("The finance ministry Published its quarterly review"));
+        assert!(body.contains("Published reports said the measure will take effect"));
+        assert!(body.contains("Updated norms for small businesses will be notified"));
+        assert!(body.contains("The ministry's full 180-page report"));
+        assert!(!body.contains("Home / India"));
+        assert!(!body.contains("INDIA NEWS"));
+        assert!(!body.contains("Updated: December 15"));
+        assert!(!body.contains("Written by News Desk"));
+        assert!(!body.contains("By Ananya Sharma"));
+        assert!(!body.contains("Subscribe to our daily newsletter"));
+        assert!(!body.contains("Share this article on WhatsApp"));
+        assert!(!body.contains("Copyright ©"));
+        assert!(!body.contains("All rights reserved"));
+        assert!(
+            body.split("\n\n").count() == 4,
+            "only genuine prose paragraphs should remain"
+        );
+    }
+
+    #[test]
+    fn bounds_oversized_json_ld_and_clears_state_between_documents() {
+        let huge_body = "LEAKED_FROM_FIRST_DOCUMENT ".repeat(12_000);
+        let huge_html = format!(
+            r#"<html><body><script type="application/ld+json">{{"@context":"https://schema.org","@type":"NewsArticle","articleBody":"{huge_body}"}}</script></body></html>"#
+        );
+        let mut extractor = HtmlExtractor::new();
+        let page = extractor.extract(huge_html.as_bytes()).unwrap();
+        assert_eq!(page.body_text, "");
+        let first_arena_bytes = extractor.arena_allocated_bytes();
+        assert!(first_arena_bytes < 1024 * 1024);
+
+        let next_html = r#"<html><body>
+          <script type="application/ld+json">{"@context":"https://schema.org","@type":"NewsArticle","headline":"Second Story","datePublished":"2026-12-15T09:00:00+05:30","articleBody":"Second document body with clean reporting text selected from JSON-LD."}</script>
+        </body></html>"#;
+        let page = extractor.extract(next_html.as_bytes()).unwrap();
+        assert_eq!(page.title.as_deref(), Some("Second Story"));
+        assert_eq!(
+            page.published_time.as_deref(),
+            Some("2026-12-15T09:00:00+05:30")
+        );
+        assert_eq!(
+            page.body_text,
+            "Second document body with clean reporting text selected from JSON-LD."
+        );
+        assert!(!page.body_text.contains("LEAKED_FROM_FIRST_DOCUMENT"));
+        assert!(extractor.arena_allocated_bytes() <= first_arena_bytes);
     }
 }
