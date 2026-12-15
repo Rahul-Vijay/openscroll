@@ -1,3 +1,4 @@
+pub mod contracts;
 pub mod lint;
 pub mod minhash;
 pub mod ranking;
