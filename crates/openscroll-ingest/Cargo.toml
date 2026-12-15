@@ -18,3 +18,4 @@ usearch.workspace = true
 xxhash-rust.workspace = true
 tokenizers.workspace = true
 ort.workspace = true
+sqlx.workspace = true
