@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "description": "Maps outlets to parent media groups and stores vetted outlet counts per region for density normalization.",
+  "region_vetted_counts": {
+    "IN": 24,
+    "IN-KA-BLR": 8,
+    "IN-MH-PNQ": 6,
+    "IN-KL": 6,
+    "IN-AS": 3,
+    "SEA": 18,
+    "SEA-SG": 8,
+    "SEA-MY-SBH": 3,
+    "WORLD": 30
+  },
+  "outlet_type_bonus": {
+    "official_primary": 1.25,
+    "regional_local": 1.15,
+    "independent": 1.15,
+    "business": 1.10,
+    "regional_sea": 1.10,
+    "national_daily": 1.00,
+    "wire": 1.00,
+    "national_tv": 0.90
+  },
+  "parent_groups": {
+    "official_rbi": { "camp_cluster": "institutional", "independent_org": true },
+    "official_pib": { "camp_cluster": "institutional", "independent_org": true },
+    "grp_hindu": { "camp_cluster": "broadsheet_a", "independent_org": true },
+    "grp_indian_express": { "camp_cluster": "broadsheet_b", "independent_org": true },
+    "grp_ht_media": { "camp_cluster": "business_mainstream", "independent_org": true },
+    "grp_printers_mysore": { "camp_cluster": "regional_ka", "independent_org": true },
+    "grp_assam_tribune": { "camp_cluster": "regional_ne", "independent_org": true },
+    "grp_mediacorp": { "camp_cluster": "sea_broadcaster", "independent_org": true },
+    "grp_nikkei": { "camp_cluster": "asia_business", "independent_org": true }
+  }
+}

@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.rkyv
+*.lmdb
+*.mdb
+*.redb
+*.onnx
+*.env
+.env.*
+.DS_Store
+*.log

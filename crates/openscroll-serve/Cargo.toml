@@ -1,0 +1,9 @@
+[package]
+name = "openscroll-serve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mimalloc.workspace = true
+openscroll-core = { path = "../openscroll-core" }

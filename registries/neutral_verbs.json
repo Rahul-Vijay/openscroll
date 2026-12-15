@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "description": "Deterministic loaded-verb and clickbait neutralization rules applied in Stage 03.",
+  "replacements": {
+    "slammed": "criticized",
+    "slams": "criticizes",
+    "blasted": "opposed",
+    "blasts": "opposes",
+    "blasted back": "responded",
+    "ripped into": "criticized",
+    "lashed out at": "criticized",
+    "tore into": "criticized",
+    "rams through": "passes",
+    "rammed through": "passed",
+    "masterstroke": "policy move",
+    "big shock": "update",
+    "massive blow": "setback",
+    "huge relief": "update",
+    "netizens react": "public reaction"
+  }
+}

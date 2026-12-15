@@ -1,0 +1,88 @@
+# OpenScroll Public Source Registry (Starter Launch Wedge: India + SEA + Official Primary)
+# Admission requires disclosed ownership, named editorial newsroom, and verifiable primary reporting.
+version: 1
+
+sources:
+  # --- Official Primary Sources (India & Regulators) ---
+  - id: rbi_press
+    name: Reserve Bank of India (Press Releases)
+    parent_group: official_rbi
+    outlet_type: official_primary
+    region_id: IN
+    lang: en
+    rss_url: https://www.rbi.org.in/pressreleases_rss.xml
+
+  - id: pib_india
+    name: Press Information Bureau (India)
+    parent_group: official_pib
+    outlet_type: official_primary
+    region_id: IN
+    lang: en
+    rss_url: https://pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=3
+
+  # --- India National & Business ---
+  - id: the_hindu_national
+    name: The Hindu (National)
+    parent_group: grp_hindu
+    outlet_type: national_daily
+    region_id: IN
+    lang: en
+    rss_url: https://www.thehindu.com/news/national/feeder/default.rss
+
+  - id: indian_express_india
+    name: The Indian Express (India)
+    parent_group: grp_indian_express
+    outlet_type: national_daily
+    region_id: IN
+    lang: en
+    rss_url: https://indianexpress.com/section/india/feed/
+
+  - id: livemint_economy
+    name: LiveMint (Economy & Policy)
+    parent_group: grp_ht_media
+    outlet_type: business
+    region_id: IN
+    lang: en
+    rss_url: https://www.livemint.com/rss/economy
+
+  # --- India Regional / City Launch Wedge ---
+  - id: deccan_herald_blr
+    name: Deccan Herald (Bengaluru)
+    parent_group: grp_printers_mysore
+    outlet_type: regional_local
+    region_id: IN-KA-BLR
+    lang: en
+    rss_url: https://www.deccanherald.com/city/bengaluru.rss
+
+  - id: the_hindu_blr
+    name: The Hindu (Bengaluru)
+    parent_group: grp_hindu
+    outlet_type: regional_local
+    region_id: IN-KA-BLR
+    lang: en
+    rss_url: https://www.thehindu.com/news/cities/bangalore/feeder/default.rss
+
+  - id: assam_tribune
+    name: The Assam Tribune
+    parent_group: grp_assam_tribune
+    outlet_type: regional_local
+    region_id: IN-AS
+    lang: en
+    rss_url: https://assamtribune.com/rss
+
+  # --- Southeast Asia ---
+  - id: cna_asia
+    name: Channel NewsAsia (Asia)
+    parent_group: grp_mediacorp
+    outlet_type: regional_sea
+    region_id: SEA
+    lang: en
+    rss_url: https://www.channelnewsasia.com/api/v1/rss-outbound-feed?_format=xml&category=6511
+
+  - id: nikkei_asia
+    name: Nikkei Asia
+    parent_group: grp_nikkei
+    outlet_type: business
+    region_id: SEA
+    lang: en
+    rss_url: https://asia.nikkei.com/rss/feed/nar
