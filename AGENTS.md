@@ -43,8 +43,12 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for full 6-stage specs, param
   - `openscroll-core::scoring` (Stage 02 objective scorer + bridging + regional parity + rumor cap + escape hatch)
   - `openscroll-core::ranking` (128 B `UserProfileBin` + SoA `BlockHotPlane` + L1 `u8` MMR — benchmarked at **9.55 µs/feed**, **104k feeds/sec** single-core)
   - `openscroll-core::lint` (`verify_numeric_fidelity`, `check_word_budget`, `O(1)` `daachorse` `Neutralizer`)
-- **Next up — Milestone 1 (Parallel Worktree Lanes):**
-  - **Lane 1 (`openscroll-core`):** Strongly-typed registry loaders (`sources.yaml`, `ownership_graph.json`) + shared `RawArticle` / `EventCluster` / `StoryCard` contracts
-  - **Lane 2 (`openscroll-core`):** `daachorse` India/SEA multilingual geo-alias normalizer + Stage 02 blind entity masker (`[PARTY_1]`, `[OUTLET_A]`)
-  - **Lane 3 (`openscroll-ingest`):** Async RSS poller (`tokio` + `reqwest` + `feed-rs`) + streaming HTML extractor (`lol_html` + `bumpalo`) + MinHash wire-dedup pipeline
-  - **Lane 4 (`openscroll-core` + `openscroll-serve`):** `rkyv` zero-copy `EditionSnapshot` + `ArcSwap` hot reload + `axum` `GET /v1/feed` endpoint with `"Why #1?"` traces
+  - **Milestone 1 (Core Deterministic Pipeline & Serving):**
+    - `openscroll-core::registry` & `contracts` (validated `sources.yaml` + `ownership_graph.json` loaders with sister-outlet collapse & `camp_correlation_rho`, plus `RawArticle` / `EventCluster` / `ScoredCluster` / `StoryCard`)
+    - `openscroll-core::geo` & `masker` (`daachorse` India/SEA multilingual geo-alias normalizer + Stage 02 encounter-order blind entity masker `[PARTY_1]` / `[OUTLET_A]` + starter JSON registries)
+    - `openscroll-ingest` (`feed` async conditional-GET RSS/Atom poller, `html` streaming `lol_html` + `bumpalo` extractor, `dedup` 32×4 banded LSH MinHash wire-dedup pipeline)
+    - `openscroll-core::snapshot` & `openscroll-serve` (`rkyv` zero-copy `EditionSnapshot` + `LoadedEdition`, wait-free `ArcSwap` hot reload, `axum` `GET /v1/feed` with Glass-Box `"Why #1?"` traces)
+- **Next up — Milestone 2 (Multilingual Clustering):**
+  - In-process `tokenizers` + `ort` INT8 BGE-M3 multilingual embeddings (zero Python)
+  - `usearch` 1-bit binary + `i8` SIMD HNSW index (`Δt ≤ 36h`, merge if `cos ≥ 0.86` or `cos ≥ 0.80 ∧ |E_a ∩ E_c| ≥ 1`)
+  - NER entity overlap merge guard + storyline timeline linking
