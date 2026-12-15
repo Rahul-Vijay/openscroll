@@ -10,4 +10,5 @@ serde_json.workspace = true
 serde_yaml_ng.workspace = true
 xxhash-rust.workspace = true
 daachorse.workspace = true
+simsimd.workspace = true
 rkyv.workspace = true

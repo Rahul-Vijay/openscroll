@@ -8,3 +8,4 @@ pub mod registry;
 pub mod scoring;
 pub mod snapshot;
 pub mod storyline;
+pub mod vector;
