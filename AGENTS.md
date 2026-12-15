@@ -48,7 +48,12 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for full 6-stage specs, param
     - `openscroll-core::geo` & `masker` (`daachorse` India/SEA multilingual geo-alias normalizer + Stage 02 encounter-order blind entity masker `[PARTY_1]` / `[OUTLET_A]` + starter JSON registries)
     - `openscroll-ingest` (`feed` async conditional-GET RSS/Atom poller, `html` streaming `lol_html` + `bumpalo` extractor, `dedup` 32×4 banded LSH MinHash wire-dedup pipeline)
     - `openscroll-core::snapshot` & `openscroll-serve` (`rkyv` zero-copy `EditionSnapshot` + `LoadedEdition`, wait-free `ArcSwap` hot reload, `axum` `GET /v1/feed` with Glass-Box `"Why #1?"` traces)
-- **Next up — Milestone 2 (Multilingual Clustering):**
-  - In-process `tokenizers` + `ort` INT8 BGE-M3 multilingual embeddings (zero Python)
-  - `usearch` 1-bit binary + `i8` SIMD HNSW index (`Δt ≤ 36h`, merge if `cos ≥ 0.86` or `cos ≥ 0.80 ∧ |E_a ∩ E_c| ≥ 1`)
-  - NER entity overlap merge guard + storyline timeline linking
+  - **Milestone 2 (Multilingual Clustering):**
+    - `openscroll-core::vector` & `ner` (`simsimd` L2/cosine/`i8`/1-bit vector math + `u8` pairwise similarity builder + deterministic Stage 01 NER entity extractor & `[0.80, 0.86)` merge guard excluding media outlets)
+    - `openscroll-ingest::embed` (`TextEmbedder` trait + in-process `tokenizers` & `ort` `load-dynamic` INT8 BGE-M3 ONNX embedder + offline `HashProjectionEmbedder`)
+    - `openscroll-ingest::cluster` (`usearch` `I8` / `B1` SIMD HNSW event clustering over `Δt ≤ 36h`, exact `simsimd` verification, sister-outlet collapse, and sliding-window eviction)
+    - `openscroll-core::storyline` & `openscroll-ingest::pipeline` (multi-day `StorylineTracker` + material-update detector driving `Δt_material` gravity decay + end-to-end `Stage01Pipeline`)
+- **Next up — Milestone 3 (Synthesis & Durable Storage):**
+  - Stage 02/03 LLM client (`temp = 0`, entity-masked rubric checklist, 2-pass Claim Matrix, framing divergence `D_frame ≥ 0.28`, deterministic numeric/neutral-verb lint gate)
+  - PostgreSQL 17 + `pgvector` (`sqlx`) durable archive + `heed` (LMDB) / `redb` 128-byte `UserProfileBin` store
+  - Embedded `DuckDB` weekly public drift audit ledger
