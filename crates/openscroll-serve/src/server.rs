@@ -333,7 +333,6 @@ async fn get_feed(
         .unwrap_or(DEFAULT_FEED_LIMIT)
         .clamp(1, MAX_FEED_LIMIT);
     let include_trace = query.include_trace.unwrap_or(true);
-    let geo_mask = query.geo_mask.unwrap_or(0);
     let user = match query.user_id {
         Some(user_id) => match state.profiles.get(user_id) {
             Ok(Some(mut profile)) => {
@@ -358,6 +357,12 @@ async fn get_feed(
         },
         None => UserProfileBin::default(),
     };
+    let geo_mask = query.geo_mask.unwrap_or_else(|| {
+        user.zoom_masks
+            .iter()
+            .copied()
+            .fold(0u64, |acc, m| acc | m)
+    });
 
     let loaded = state.load_guard();
     let archived = loaded.archived();
@@ -425,6 +430,29 @@ async fn post_profile_feedback(
             .into_response();
     }
 
+    if request.topic_idx.is_some() != request.topic_delta_q100.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                status: "error",
+                error: "topic_idx and topic_delta_q100 must be provided together".to_string(),
+                retained_edition_id: None,
+            }),
+        )
+            .into_response();
+    }
+    if request.source_slot.is_some() != request.source_delta_q100.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                status: "error",
+                error: "source_slot and source_delta_q100 must be provided together".to_string(),
+                retained_edition_id: None,
+            }),
+        )
+            .into_response();
+    }
+
     let FeedbackRequest {
         user_id,
         topic_idx,
@@ -441,7 +469,7 @@ async fn post_profile_feedback(
                 profile.zoom_masks = masks;
             }
             if let (Some(idx), Some(delta)) = (topic_idx, topic_delta_q100) {
-                profile.apply_private_feedback(idx, delta, essential.unwrap_or(false));
+                profile.apply_private_feedback(idx, delta, essential.unwrap_or(true));
             }
             if let (Some(slot), Some(delta)) = (source_slot, source_delta_q100) {
                 profile.apply_source_nudge(slot, delta);
@@ -1025,5 +1053,161 @@ mod tests {
         assert_eq!(body["topic_mults_q100"][MAX_TOPICS - 1], 110);
         assert_eq!(body["source_nudges_q100"][MAX_SOURCE_NUDGES - 1], 10);
         assert_eq!(body["global_gradient"], 0);
+    }
+
+    #[tokio::test]
+    async fn feedback_handles_i16_extremes_and_defaults_essential_true() {
+        let router = build_router(demo_state(None));
+
+        let response = router
+            .clone()
+            .oneshot(post_json_request(
+                "/v1/profile/feedback",
+                serde_json::json!({
+                    "user_id": 21,
+                    "topic_idx": 0,
+                    "topic_delta_q100": i16::MAX,
+                    "essential": true,
+                    "source_slot": 0,
+                    "source_delta_q100": i16::MAX
+                }),
+            ))
+            .await
+            .expect("max extreme");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["topic_mults_q100"][0], 180);
+        assert_eq!(body["source_nudges_q100"][0], 80);
+
+        let response = router
+            .clone()
+            .oneshot(post_json_request(
+                "/v1/profile/feedback",
+                serde_json::json!({
+                    "user_id": 21,
+                    "topic_idx": 0,
+                    "topic_delta_q100": i16::MIN,
+                    "essential": true,
+                    "source_slot": 0,
+                    "source_delta_q100": i16::MIN
+                }),
+            ))
+            .await
+            .expect("min extreme");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["topic_mults_q100"][0], 30);
+        assert_eq!(body["source_nudges_q100"][0], -80);
+
+        // Omitting "essential" must default to true (clamp at 30, never 0).
+        let response = router
+            .clone()
+            .oneshot(post_json_request(
+                "/v1/profile/feedback",
+                serde_json::json!({
+                    "user_id": 22,
+                    "topic_idx": 3,
+                    "topic_delta_q100": -500
+                }),
+            ))
+            .await
+            .expect("omitted essential");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["topic_mults_q100"][3], 30);
+
+        let response = router
+            .clone()
+            .oneshot(post_json_request(
+                "/v1/profile/feedback",
+                serde_json::json!({
+                    "user_id": 22,
+                    "topic_idx": 3,
+                    "topic_delta_q100": i16::MAX
+                }),
+            ))
+            .await
+            .expect("omitted essential max");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["topic_mults_q100"][3], 180);
+
+        // Explicit essential: false still allows muting to 0.
+        let response = router
+            .oneshot(post_json_request(
+                "/v1/profile/feedback",
+                serde_json::json!({
+                    "user_id": 22,
+                    "topic_idx": 3,
+                    "topic_delta_q100": -500,
+                    "essential": false
+                }),
+            ))
+            .await
+            .expect("explicit non-essential");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["topic_mults_q100"][3], 0);
+    }
+
+    #[tokio::test]
+    async fn feedback_rejects_half_specified_pairs_without_storing_profile() {
+        let state = demo_state(None);
+        let profiles = Arc::clone(&state.profiles);
+        let router = build_router(state);
+
+        let invalid_bodies = [
+            serde_json::json!({"user_id": 31, "topic_idx": 2}),
+            serde_json::json!({"user_id": 31, "topic_delta_q100": 25}),
+            serde_json::json!({"user_id": 31, "source_slot": 4}),
+            serde_json::json!({"user_id": 31, "source_delta_q100": 25}),
+        ];
+        for payload in invalid_bodies {
+            let response = router
+                .clone()
+                .oneshot(post_json_request("/v1/profile/feedback", payload))
+                .await
+                .expect("half-specified response");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = json_body(response).await;
+            assert_eq!(body["status"], "error");
+            assert!(profiles.get(31).expect("profile lookup").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn persisted_zoom_masks_default_feed_geo_mask_and_pin_emergency() {
+        let router = build_router(demo_state(None));
+
+        let response = router
+            .clone()
+            .oneshot(post_json_request(
+                "/v1/profile/feedback",
+                serde_json::json!({
+                    "user_id": 41,
+                    "zoom_masks": [1, 0, 0, 0, 0]
+                }),
+            ))
+            .await
+            .expect("persist zoom masks");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = feed_body(&router, "/v1/feed?user_id=41&block=IN-KA-BLR").await;
+        assert_eq!(body["geo_mask"], 1);
+        let blr = &body["blocks"][0];
+        let top = &blr["cards"][0];
+        assert_eq!(top["story_id"], 1001);
+        assert_eq!(top["why_ranked"]["pinned_emergency"], true);
+
+        // Explicit geo_mask still overrides persisted zoom_masks.
+        let body = feed_body(&router, "/v1/feed?user_id=41&block=IN-KA-BLR&geo_mask=0").await;
+        assert_eq!(body["geo_mask"], 0);
+        let top = &body["blocks"][0]["cards"][0];
+        assert_eq!(top["story_id"], 1002);
+        assert_eq!(top["why_ranked"]["pinned_emergency"], false);
+
+        // Anonymous/default users still yield geo_mask 0.
+        let body = feed_body(&router, "/v1/feed?block=IN-KA-BLR").await;
+        assert_eq!(body["geo_mask"], 0);
     }
 }

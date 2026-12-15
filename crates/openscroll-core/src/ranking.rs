@@ -47,7 +47,7 @@ impl UserProfileBin {
         }
         let min_q: i16 = if essential { 30 } else { 0 };
         let cur = i16::from(self.topic_mults_q100[topic_idx]);
-        self.topic_mults_q100[topic_idx] = (cur + delta_q100).clamp(min_q, 180) as u8;
+        self.topic_mults_q100[topic_idx] = cur.saturating_add(delta_q100).clamp(min_q, 180) as u8;
     }
 
     /// Update private outlet/source nudge strictly inside user's own sandbox (`∇_global = 0`).
@@ -58,7 +58,7 @@ impl UserProfileBin {
             return;
         }
         let cur = i16::from(self.source_nudges_q100[source_slot]);
-        self.source_nudges_q100[source_slot] = (cur + delta_q100).clamp(-80, 80) as i8;
+        self.source_nudges_q100[source_slot] = cur.saturating_add(delta_q100).clamp(-80, 80) as i8;
     }
 
     /// Zero-allocation portable little-endian codec: packs exactly 128 bytes onto the stack.
@@ -351,6 +351,25 @@ mod tests {
         let mut oversized = [0u8; USER_PROFILE_BIN_BYTES + 1];
         oversized[..USER_PROFILE_BIN_BYTES].copy_from_slice(&encoded);
         assert!(UserProfileBin::from_slice(&oversized).is_none());
+    }
+
+    #[test]
+    fn apply_feedback_and_nudge_saturate_on_i16_extremes() {
+        let mut profile = UserProfileBin::default();
+        profile.apply_private_feedback(0, i16::MAX, true);
+        assert_eq!(profile.topic_mults_q100[0], 180);
+        profile.apply_private_feedback(0, i16::MIN, true);
+        assert_eq!(profile.topic_mults_q100[0], 30);
+
+        profile.apply_private_feedback(1, i16::MAX, false);
+        assert_eq!(profile.topic_mults_q100[1], 180);
+        profile.apply_private_feedback(1, i16::MIN, false);
+        assert_eq!(profile.topic_mults_q100[1], 0);
+
+        profile.apply_source_nudge(0, i16::MAX);
+        assert_eq!(profile.source_nudges_q100[0], 80);
+        profile.apply_source_nudge(0, i16::MIN);
+        assert_eq!(profile.source_nudges_q100[0], -80);
     }
 
     #[test]
