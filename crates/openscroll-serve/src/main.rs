@@ -13,8 +13,10 @@ use openscroll_core::ranking::{
 static GLOBAL: MiMalloc = MiMalloc;
 
 fn build_synthetic_block() -> BlockHotPlane {
-    let mut plane = BlockHotPlane::default();
-    plane.len = MAX_BLOCK_STORIES;
+    let mut plane = BlockHotPlane {
+        len: MAX_BLOCK_STORIES,
+        ..BlockHotPlane::default()
+    };
     for i in 0..MAX_BLOCK_STORIES {
         plane.story_ids[i] = 10_000 + i as u64;
         plane.s_obj[i] = 4.5 + ((i * 37) % 55) as f32 * 0.1;

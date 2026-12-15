@@ -182,8 +182,10 @@ mod tests {
 
     #[test]
     fn mmr_and_controversy_cap_prevent_duplicate_stacking_and_pin_emergency() {
-        let mut plane = BlockHotPlane::default();
-        plane.len = 4;
+        let mut plane = BlockHotPlane {
+            len: 4,
+            ..BlockHotPlane::default()
+        };
         // 0: High-score policy bill (controversy 7)
         plane.story_ids[0] = 100;
         plane.s_obj[0] = 9.2;
@@ -197,8 +199,8 @@ mod tests {
         plane.freshness[1] = 0.90;
         plane.topic_id[1] = 1;
         plane.controversy_id[1] = 7;
-        plane.sim_u8[0 * MAX_BLOCK_STORIES + 1] = 230;
-        plane.sim_u8[1 * MAX_BLOCK_STORIES + 0] = 230;
+        plane.sim_u8[1] = 230;
+        plane.sim_u8[MAX_BLOCK_STORIES] = 230;
 
         // 2: Distinct economy story
         plane.story_ids[2] = 102;
