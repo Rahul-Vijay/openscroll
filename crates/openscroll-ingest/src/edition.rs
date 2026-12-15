@@ -138,8 +138,10 @@ struct PublishedCard<'a> {
 
 /// Builds the canonical OpenScroll Zoom-Stack block list.
 ///
-/// Regional blocks use ancestor-propagated geographic bitmasks while `WORLD` uses
-/// `geo_mask == 0` as the catch-all block.
+/// Regional blocks use their single own-region bit so hyperlocal blocks only
+/// receive hyperlocal stories (a story carries its own region plus ancestors,
+/// so subset matching keeps national stories out of sub-regional blocks).
+/// `WORLD` uses `geo_mask == 0` as the catch-all block.
 pub fn build_default_zoom_blocks(geo: &GeoNormalizer) -> Vec<ZoomBlockSpec> {
     [
         ("IN-KA-BLR", "Bengaluru"),
@@ -155,7 +157,7 @@ pub fn build_default_zoom_blocks(geo: &GeoNormalizer) -> Vec<ZoomBlockSpec> {
         geo_mask: if code == "WORLD" {
             0
         } else {
-            geo.region_mask(code).unwrap_or(0)
+            geo.region_bit(code).unwrap_or(0)
         },
     })
     .collect()
@@ -283,7 +285,9 @@ fn build_block_snapshot(
 ) -> ZoomBlockSnapshot {
     let mut selected: Vec<&PublishedCard<'_>> = published
         .iter()
-        .filter(|item| spec.geo_mask == 0 || (item.card.geo_mask & spec.geo_mask) != 0)
+        .filter(|item| {
+            spec.geo_mask == 0 || (item.card.geo_mask & spec.geo_mask) == spec.geo_mask
+        })
         .collect();
     selected.sort_by(|left, right| {
         right
@@ -494,7 +498,7 @@ mod tests {
                 "rbi" => rubric_json(9.0, 8.5, "Enacted", 6.8),
                 "assam" => rubric_json(9.5, 8.8, "Enacted", 8.8),
                 "breaking" => rubric_json(5.0, 5.0, "Enacted", 6.0),
-                "unverified" => rubric_json(7.0, 7.0, "TalkOrReaction", 2.0),
+                "unverified" => rubric_json(9.0, 9.0, "Enacted", 2.0),
                 other => panic!("unexpected rubric story selector: {other}"),
             }
         } else if system.contains("claim-matrix") {
@@ -781,6 +785,9 @@ mod tests {
         let llm = KeywordLlm::new();
         let blocks = build_default_zoom_blocks(pipeline.geo());
         let assam_mask = pipeline.geo().region_mask("IN-AS").expect("Assam mask");
+        let assam_bit = pipeline.geo().region_bit("IN-AS").expect("Assam bit");
+        let blr_bit = pipeline.geo().region_bit("IN-KA-BLR").expect("BLR bit");
+        let india_bit = pipeline.geo().region_bit("IN").expect("India bit");
         let world_block = blocks
             .iter()
             .find(|block| block.block_id == "WORLD")
@@ -790,7 +797,17 @@ mod tests {
             .iter()
             .find(|block| block.block_id == "IN-AS")
             .expect("IN-AS block");
-        assert_eq!(assam_block_spec.geo_mask, assam_mask);
+        assert_eq!(assam_block_spec.geo_mask, assam_bit);
+        let blr_block_spec = blocks
+            .iter()
+            .find(|block| block.block_id == "IN-KA-BLR")
+            .expect("IN-KA-BLR block");
+        assert_eq!(blr_block_spec.geo_mask, blr_bit);
+        let india_block_spec = blocks
+            .iter()
+            .find(|block| block.block_id == "IN")
+            .expect("IN block");
+        assert_eq!(india_block_spec.geo_mask, india_bit);
 
         let config = EditionCompileConfig {
             edition_id: 77,
@@ -849,7 +866,8 @@ mod tests {
 
         let unverified_card = find_card(&output.published_cards, unverified_cluster_id);
         assert_eq!(unverified_card.badge, VerificationTier::UnverifiedClaim);
-        assert!(unverified_card.score.s_obj <= 4.5);
+        assert!(unverified_card.score.rumor_capped);
+        assert!((unverified_card.score.s_obj - 4.5).abs() < 1e-6);
         let evidence_gap = unverified_card
             .evidence_gap
             .as_deref()
@@ -873,6 +891,39 @@ mod tests {
             })
             .count();
         assert_eq!(breaking_requests, 1);
+
+        // Exact regional isolation: hyperlocal blocks only hold hyperlocal stories.
+        let snapshot_story_ids = |block_id: &str| -> Vec<u64> {
+            output
+                .snapshot
+                .blocks
+                .iter()
+                .find(|block| block.block_id == block_id)
+                .unwrap_or_else(|| panic!("missing snapshot block {block_id}"))
+                .cards
+                .iter()
+                .map(|card| card.story_id)
+                .collect()
+        };
+        assert_eq!(snapshot_story_ids("IN-AS"), vec![assam_cluster_id]);
+        assert!(snapshot_story_ids("IN-KA-BLR").is_empty());
+        assert!(snapshot_story_ids("SEA").is_empty());
+        let india_snapshot_ids = snapshot_story_ids("IN");
+        assert_eq!(india_snapshot_ids.len(), 3);
+        for expected in [rbi_cluster_id, assam_cluster_id, unverified_cluster_id] {
+            assert!(
+                india_snapshot_ids.contains(&expected),
+                "IN block missing story {expected}"
+            );
+        }
+        let world_snapshot_ids = snapshot_story_ids("WORLD");
+        assert_eq!(world_snapshot_ids.len(), 3);
+        for expected in [rbi_cluster_id, assam_cluster_id, unverified_cluster_id] {
+            assert!(
+                world_snapshot_ids.contains(&expected),
+                "WORLD block missing story {expected}"
+            );
+        }
 
         // Snapshot hot planes and card projections.
         let world_snapshot = output
@@ -917,7 +968,8 @@ mod tests {
             .find(|card| card.story_id == unverified_cluster_id)
             .expect("unverified snapshot card");
         assert_eq!(unverified_snapshot_card.verification_tier, 2);
-        assert!(unverified_snapshot_card.s_obj <= 4.5);
+        assert!(unverified_snapshot_card.rumor_capped);
+        assert!((unverified_snapshot_card.s_obj - 4.5).abs() < 1e-6);
         let rbi_snapshot_card = world_snapshot
             .cards
             .iter()
@@ -982,7 +1034,7 @@ mod tests {
             .compute_weekly_report(window_start, window_end, &AuditDriftThresholds::default())
             .expect("weekly report");
         assert_eq!(report.total_cards, 3);
-        assert!(report.rumor_cap_rate.abs() < 1e-9);
+        assert!((report.rumor_cap_rate - (1.0 / 3.0)).abs() < 1e-9);
         assert!((report.under_reported_boost_rate - (1.0 / 3.0)).abs() < 1e-9);
         assert_eq!(report.total_wire_collapsed, 1);
         let assam_slice = report
@@ -1025,34 +1077,46 @@ mod tests {
         let archived = loaded.archived();
         assert_eq!(archived.edition_id, 77);
         assert_eq!(archived.blocks.len(), 5);
-        let assam_block = archived
-            .blocks
-            .iter()
-            .find(|block| block.block_id.as_str() == "IN-AS")
-            .expect("archived IN-AS block");
-        assert_eq!(assam_block.cards.len(), 3);
+        let archived_block = |block_id: &str| {
+            archived
+                .blocks
+                .iter()
+                .find(|block| block.block_id.as_str() == block_id)
+                .unwrap_or_else(|| panic!("missing archived block {block_id}"))
+        };
+        assert_eq!(archived_block("IN-AS").cards.len(), 1);
+        assert!(archived_block("IN-KA-BLR").cards.is_empty());
+        assert!(archived_block("SEA").cards.is_empty());
+        assert_eq!(archived_block("IN").cards.len(), 3);
+        assert_eq!(archived_block("WORLD").cards.len(), 3);
+        let india_block = archived_block("IN");
 
         let assam_user = UserProfileBin {
             user_id: 42,
-            zoom_masks: [assam_mask, 0, 0, 0, 0],
+            zoom_masks: [assam_bit, 0, 0, 0, 0],
             ..UserProfileBin::default()
         };
         let role_fit = [7.0_f32; MAX_TOPICS];
         let mut ranked = Vec::new();
         rank_archived_block(
-            assam_block,
+            india_block,
             &assam_user,
-            assam_mask,
+            assam_bit,
             &role_fit,
             0.72,
             5,
             &mut ranked,
         );
-        assert!(ranked.len() >= 2);
+        assert_eq!(ranked.len(), 3);
         assert_eq!(ranked[0].story_id, assam_cluster_id);
         assert!(ranked[0].pinned_emergency);
         assert!(ranked.iter().any(|slot| slot.story_id == rbi_cluster_id));
-        let trace = build_why_ranked_trace(1, &ranked[0], &assam_block.cards[ranked[0].index]);
+        assert!(
+            ranked
+                .iter()
+                .any(|slot| slot.story_id == unverified_cluster_id)
+        );
+        let trace = build_why_ranked_trace(1, &ranked[0], &india_block.cards[ranked[0].index]);
         assert_eq!(trace.rank, 1);
         assert!(trace.pinned_emergency);
         assert!(trace.explanation.contains("Emergency pin"));
@@ -1060,6 +1124,29 @@ mod tests {
         assert!((trace.obj_contribution - 0.45 * trace.s_obj).abs() < 1e-5);
         assert!((trace.fit_contribution - 0.35 * trace.s_fit).abs() < 1e-5);
         assert!((trace.freshness_contribution - 2.0 * trace.freshness).abs() < 1e-5);
+
+        // A Bengaluru user on the same IN block does not get Assam's emergency pinned.
+        let blr_user = UserProfileBin {
+            user_id: 43,
+            zoom_masks: [blr_bit, 0, 0, 0, 0],
+            ..UserProfileBin::default()
+        };
+        let mut blr_ranked = Vec::new();
+        rank_archived_block(
+            india_block,
+            &blr_user,
+            blr_bit,
+            &role_fit,
+            0.72,
+            5,
+            &mut blr_ranked,
+        );
+        assert_eq!(blr_ranked.len(), 3);
+        let blr_assam_slot = blr_ranked
+            .iter()
+            .find(|slot| slot.story_id == assam_cluster_id)
+            .expect("Assam slot for Bengaluru user");
+        assert!(!blr_assam_slot.pinned_emergency);
 
         // Private topic multiplier isolation between two users (∇_global = 0).
         let rbi_topic = rbi_card.topic_id as usize;
@@ -1071,9 +1158,9 @@ mod tests {
 
         let mut plain_ranked = Vec::new();
         rank_archived_block(
-            assam_block,
+            india_block,
             &plain_user,
-            assam_mask,
+            assam_bit,
             &role_fit,
             0.72,
             5,
@@ -1081,9 +1168,9 @@ mod tests {
         );
         let mut boosted_ranked = Vec::new();
         rank_archived_block(
-            assam_block,
+            india_block,
             &boosted_user,
-            assam_mask,
+            assam_bit,
             &role_fit,
             0.72,
             5,
@@ -1373,7 +1460,8 @@ mod tests {
         }
         assert!(world.cards[0].s_obj > world.cards[1].s_obj);
         assert!(world.cards[1].s_obj > world.cards[2].s_obj);
-        assert!(world.cards[2].s_obj <= 4.5);
+        assert!(world.cards[2].rumor_capped);
+        assert!((world.cards[2].s_obj - 4.5).abs() < 1e-6);
 
         let expected_sim = pairwise_sim_u8(&[
             &[1.0_f32, 0.0],
