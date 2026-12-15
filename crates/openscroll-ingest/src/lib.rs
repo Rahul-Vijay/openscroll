@@ -11,4 +11,5 @@ pub mod feed;
 pub mod html;
 pub mod llm;
 pub mod pipeline;
+pub mod runner;
 pub mod synthesize;

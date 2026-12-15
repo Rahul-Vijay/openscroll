@@ -28,6 +28,7 @@ use openscroll_ingest::embed::HashProjectionEmbedder;
 use openscroll_ingest::html::HtmlExtractor;
 use openscroll_ingest::llm::{LlmClient, LlmError, LlmRequest, LlmResponse};
 use openscroll_ingest::pipeline::{Stage01ArticleOutcome, Stage01Pipeline};
+use openscroll_ingest::runner::{RunnerConfig, run_daemon};
 use openscroll_ingest::synthesize::{BreakingGateConfig, SynthesisConfig};
 
 const SOURCES_YAML: &str = include_str!("../../../registries/sources.yaml");
@@ -76,8 +77,40 @@ fn main() {
             "Stages 01–05 batch worker (Crawl → Dedup → Cluster → Score → Synthesize → Edition)\n"
         );
         println!("USAGE:\n  openscroll-ingest [--smoke-test]");
-        println!("\nOPTIONS:");
+        println!("  openscroll-ingest run [OPTIONS]\n");
+        println!("OPTIONS:");
         println!("  --smoke-test, --help, -h");
+        println!("\nRUN OPTIONS:");
+        println!("  --registries-dir <DIR>        Registry directory (default: registries)");
+        println!(
+            "  --snapshot-out <PATH>         Atomic rkyv snapshot output (default: data/edition.rkyv)"
+        );
+        println!(
+            "  --audit-db <PATH>             DuckDB drift audit ledger (default: data/audit.duckdb)"
+        );
+        println!(
+            "  --llm-base-url <URL>          OpenAI-compatible endpoint (env OPENSCROLL_LLM_BASE_URL / OPENAI_BASE_URL)"
+        );
+        println!(
+            "  --llm-model <MODEL>           Model name (env OPENSCROLL_LLM_MODEL)"
+        );
+        println!(
+            "  --llm-api-key <KEY>           API key (env OPENSCROLL_LLM_API_KEY / OPENAI_API_KEY; optional locally)"
+        );
+        println!("  --onnx-model <PATH>           Optional BGE-M3 INT8 ONNX model");
+        println!("  --onnx-tokenizer <PATH>       Optional BGE-M3 tokenizer.json (required with --onnx-model)");
+        println!("  --onnx-dylib <PATH>           Optional ONNX Runtime shared library path");
+        println!(
+            "  --reload-url <URL>            Optional POST /v1/admin/reload hook to openscroll-serve"
+        );
+        println!(
+            "  --interval-secs <N>           Daemon loop interval seconds (0 = run once)"
+        );
+        println!(
+            "  --max-articles-per-feed <N>   Max feed entries ingested per source (default: 10)"
+        );
+        println!("  --edition-id-prefix <PREFIX>  Edition id prefix (default: ed)");
+        println!("  --once                        Run one cycle and exit");
         println!("\nPIPELINE MODULES:");
         println!(
             "  feed       Async RSS 2.0 / Atom / RSS 1.0 poller with conditional GET and retries"
@@ -108,6 +141,31 @@ fn main() {
         println!(
             "  edition    End-to-end Stages 01–05 edition compiler and atomic rkyv snapshot writer"
         );
+        println!(
+            "  runner     Production batch/daemon worker CLI (`run`) with reload hook"
+        );
+        return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("run") {
+        let config = match RunnerConfig::from_cli_args(&args[2..]) {
+            Ok(config) => config,
+            Err(err) => {
+                eprintln!("openscroll-ingest run: {err}");
+                std::process::exit(2);
+            }
+        };
+        let runtime = match tokio::runtime::Runtime::new() {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                eprintln!("openscroll-ingest run: failed to start async runtime: {err}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(err) = runtime.block_on(run_daemon(&config)) {
+            eprintln!("openscroll-ingest run failed: {err}");
+            std::process::exit(1);
+        }
         return;
     }
 
