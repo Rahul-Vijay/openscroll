@@ -11,19 +11,20 @@
 use std::fmt;
 
 use openscroll_core::contracts::{EventCluster, GeoScope, RawArticle};
+pub use openscroll_core::ner::{
+    DEFAULT_CLUSTER_COSINE_GUARDED, DEFAULT_CLUSTER_COSINE_HIGH,
+    DEFAULT_MIN_ENTITY_OVERLAP as DEFAULT_CLUSTER_MIN_ENTITY_OVERLAP,
+};
 use openscroll_core::registry::{OwnershipGraph, RegistryError, SourceRegistry};
+use openscroll_core::vector::{
+    cosine_similarity, l2_normalize_in_place, update_centroid_running,
+};
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind, b1x8};
 
 /// Default sliding temporal cluster window: 36 hours.
 pub const DEFAULT_CLUSTER_WINDOW_SECS: i64 = 36 * 3600;
 /// Default BGE-M3 embedding dimensionality.
 pub const DEFAULT_CLUSTER_DIMS: usize = 1024;
-/// Default unconditional merge cosine threshold.
-pub const DEFAULT_CLUSTER_COSINE_HIGH: f32 = 0.86;
-/// Default guarded-band merge cosine threshold (requires entity overlap).
-pub const DEFAULT_CLUSTER_COSINE_GUARDED: f32 = 0.80;
-/// Default minimum entity overlap inside the guarded cosine band.
-pub const DEFAULT_CLUSTER_MIN_ENTITY_OVERLAP: usize = 1;
 /// Default HNSW top-K candidate count.
 pub const DEFAULT_CLUSTER_TOP_K: usize = 16;
 
@@ -240,7 +241,7 @@ impl EventClusterer {
             if article.published_at.abs_diff(cluster.anchor_time) > window_secs {
                 continue;
             }
-            let cosine = dot(&input.embedding, &cluster.centroid).clamp(-1.0, 1.0);
+            let cosine = cosine_similarity(&input.embedding, &cluster.centroid);
             if !cosine.is_finite() || cosine < self.config.cosine_guarded {
                 continue;
             }
@@ -265,12 +266,10 @@ impl EventClusterer {
             let Some(cluster) = self.clusters.get_mut(&cluster_id) else {
                 unreachable!("selected cluster id must exist");
             };
-            let count = cluster.articles.len() as f32;
-            let next_count = count + 1.0;
-            for (centroid, &value) in cluster.centroid.iter_mut().zip(input.embedding.iter()) {
-                *centroid = (*centroid * count + value) / next_count;
+            let prev_count = cluster.articles.len();
+            if !update_centroid_running(&mut cluster.centroid, prev_count, &input.embedding) {
+                return Err(ClusterError::EmptyEmbedding);
             }
-            normalize_in_place(&mut cluster.centroid)?;
             if input.article.published_at < cluster.anchor_time {
                 cluster.anchor_time = input.article.published_at;
             }
@@ -397,32 +396,11 @@ fn index_error(err: impl fmt::Display) -> ClusterError {
 }
 
 fn normalize_in_place(vector: &mut [f32]) -> Result<(), ClusterError> {
-    let mut sum_sq = 0.0f64;
-    for &value in vector.iter() {
-        if !value.is_finite() {
-            return Err(ClusterError::EmptyEmbedding);
-        }
-        let widened = f64::from(value);
-        sum_sq += widened * widened;
+    if l2_normalize_in_place(vector) {
+        Ok(())
+    } else {
+        Err(ClusterError::EmptyEmbedding)
     }
-    let norm = sum_sq.sqrt();
-    if !norm.is_finite() || norm <= f64::EPSILON {
-        return Err(ClusterError::EmptyEmbedding);
-    }
-    let inv_norm = (1.0 / norm) as f32;
-    for value in vector.iter_mut() {
-        *value *= inv_norm;
-    }
-    Ok(())
-}
-
-#[inline]
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let mut acc = 0.0f32;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        acc += x * y;
-    }
-    acc
 }
 
 fn entity_overlap(article_entities: &[String], cluster_entities: &[String]) -> usize {

@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::contracts::{EventCluster, GeoScope};
 use crate::lint::extract_numeric_tokens;
+use crate::ner::entity_overlap_count;
 use crate::scoring::{OutletType, VerificationTier};
+use crate::vector::{cosine_similarity, l2_normalize_in_place, update_centroid_running};
 
 /// Why a linked cluster counts as a material factual update to an existing storyline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -199,7 +201,7 @@ impl StorylineTracker {
             {
                 continue;
             }
-            let entity_overlap = count_entity_overlap(&storyline.entities, &input_entities);
+            let entity_overlap = entity_overlap_count(&storyline.entities, &input_entities);
             if entity_overlap < self.config.min_entity_overlap {
                 continue;
             }
@@ -300,11 +302,15 @@ impl StorylineTracker {
                 if verification_upgrade {
                     storyline.best_verification_tier = input.verification_tier;
                 }
-                storyline.centroid_vec = update_centroid(
-                    &storyline.centroid_vec,
-                    &input_vec,
-                    storyline.timeline.len(),
-                );
+                if storyline.centroid_vec.len() == input_vec.len() && !input_vec.is_empty() {
+                    let prev_count = storyline.timeline.len().max(1);
+                    if !update_centroid_running(&mut storyline.centroid_vec, prev_count, &input_vec)
+                    {
+                        storyline.centroid_vec = input_vec.clone();
+                    }
+                } else if !input_vec.is_empty() {
+                    storyline.centroid_vec = input_vec.clone();
+                }
                 let insert_at = storyline
                     .timeline
                     .partition_point(|node| node.timestamp <= input.timestamp);
@@ -444,76 +450,12 @@ fn extract_fact_tokens(fact_texts: &[String]) -> BTreeSet<String> {
     tokens
 }
 
-/// Zero-alloc O(|a| + |b|) intersection count over two sorted, deduplicated entity slices.
-fn count_entity_overlap(story_entities: &[String], input_entities: &[String]) -> usize {
-    let mut i = 0usize;
-    let mut j = 0usize;
-    let mut count = 0usize;
-    while i < story_entities.len() && j < input_entities.len() {
-        match story_entities[i].cmp(&input_entities[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                count += 1;
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    count
-}
-
 fn normalize_vec(v: &[f32]) -> Vec<f32> {
-    let mut norm_sq = 0.0f32;
-    for &x in v {
-        norm_sq += x * x;
+    let mut normalized = v.to_vec();
+    if !l2_normalize_in_place(&mut normalized) {
+        normalized.fill(0.0);
     }
-    let norm = norm_sq.sqrt();
-    if !norm.is_finite() || norm <= 0.0 {
-        return vec![0.0; v.len()];
-    }
-    let inv = 1.0 / norm;
-    v.iter().map(|&x| x * inv).collect()
-}
-
-fn update_centroid(current: &[f32], incoming: &[f32], prior_count: usize) -> Vec<f32> {
-    if incoming.is_empty() {
-        return current.to_vec();
-    }
-    if current.is_empty() || current.len() != incoming.len() {
-        return normalize_vec(incoming);
-    }
-    let weight = prior_count.max(1) as f32;
-    let mut merged = Vec::with_capacity(current.len());
-    for (&cur, &new) in current.iter().zip(incoming.iter()) {
-        merged.push(cur * weight + new);
-    }
-    normalize_vec(&merged)
-}
-
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    if a.is_empty() || a.len() != b.len() {
-        return 0.0;
-    }
-    let mut dot = 0.0f32;
-    let mut norm_a = 0.0f32;
-    let mut norm_b = 0.0f32;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        dot += x * y;
-        norm_a += x * x;
-        norm_b += y * y;
-    }
-    if !dot.is_finite() || !norm_a.is_finite() || !norm_b.is_finite() {
-        return 0.0;
-    }
-    if norm_a <= 0.0 || norm_b <= 0.0 {
-        return 0.0;
-    }
-    let denom = norm_a.sqrt() * norm_b.sqrt();
-    if denom <= 0.0 || !denom.is_finite() {
-        return 0.0;
-    }
-    (dot / denom).clamp(-1.0, 1.0)
+    normalized
 }
 
 #[cfg(test)]
