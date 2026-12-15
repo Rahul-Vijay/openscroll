@@ -2,12 +2,16 @@
 //! Lock-free SoA hot plane + 128-byte UserProfileBin + L1-cached u8 MMR re-ranker.
 
 use std::hint::black_box;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use mimalloc::MiMalloc;
 use openscroll_core::ranking::{
     BlockHotPlane, MAX_BLOCK_STORIES, MAX_TOPICS, UserProfileBin, rank_and_diversify,
 };
+use openscroll_core::snapshot::LoadedEdition;
+use openscroll_serve::demo::build_demo_edition;
+use openscroll_serve::server::{AppState, build_router};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -39,12 +43,89 @@ fn build_synthetic_block() -> BlockHotPlane {
     plane
 }
 
+fn print_help() {
+    println!("openscroll-serve {}", env!("CARGO_PKG_VERSION"));
+    println!("Stages 04–06 bare-metal edge feed server\n");
+    println!("USAGE:");
+    println!("  openscroll-serve [--bench]");
+    println!("  openscroll-serve serve [--bind 127.0.0.1:8080] [--snapshot /path/to/edition.rkyv]");
+}
+
+fn parse_serve_args(args: &[String]) -> Result<(String, Option<PathBuf>), String> {
+    let mut bind = "127.0.0.1:8080".to_string();
+    let mut snapshot: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--bind" {
+            i += 1;
+            let value = args
+                .get(i)
+                .ok_or_else(|| "--bind requires an address value".to_string())?;
+            bind = value.clone();
+        } else if let Some(value) = arg.strip_prefix("--bind=") {
+            bind = value.to_string();
+        } else if arg == "--snapshot" {
+            i += 1;
+            let value = args
+                .get(i)
+                .ok_or_else(|| "--snapshot requires a path value".to_string())?;
+            snapshot = Some(PathBuf::from(value));
+        } else if let Some(value) = arg.strip_prefix("--snapshot=") {
+            snapshot = Some(PathBuf::from(value));
+        } else {
+            return Err(format!("unknown serve argument: {arg}"));
+        }
+        i += 1;
+    }
+    Ok((bind, snapshot))
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+fn run_serve(args: &[String]) -> Result<(), String> {
+    let (bind, snapshot_path) = parse_serve_args(args)?;
+    let edition = match snapshot_path.as_deref() {
+        Some(path) => LoadedEdition::from_file(path)
+            .map_err(|err| format!("failed to load snapshot {}: {err}", path.display()))?,
+        None => {
+            let snapshot = build_demo_edition();
+            LoadedEdition::from_snapshot(&snapshot)
+                .map_err(|err| format!("failed to build demo edition: {err}"))?
+        }
+    };
+    let state = AppState::new(edition, snapshot_path);
+    let app = build_router(state);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_io()
+        .build()
+        .map_err(|err| format!("failed to start tokio runtime: {err}"))?;
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(&bind)
+            .await
+            .map_err(|err| format!("failed to bind {bind}: {err}"))?;
+        println!("openscroll-serve listening on http://{bind}");
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+            .map_err(|err| format!("server error: {err}"))
+    })
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("openscroll-serve {}", env!("CARGO_PKG_VERSION"));
-        println!("Stages 04–06 bare-metal edge feed server\n");
-        println!("USAGE:\n  openscroll-serve [--bench]");
+        print_help();
+        return;
+    }
+    if args.first().is_some_and(|a| a == "serve") {
+        if let Err(err) = run_serve(&args[1..]) {
+            eprintln!("openscroll-serve: {err}");
+            std::process::exit(1);
+        }
         return;
     }
 
