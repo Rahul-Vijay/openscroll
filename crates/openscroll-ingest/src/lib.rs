@@ -5,6 +5,7 @@ pub mod archive;
 pub mod audit;
 pub mod cluster;
 pub mod dedup;
+pub mod edition;
 pub mod embed;
 pub mod feed;
 pub mod html;

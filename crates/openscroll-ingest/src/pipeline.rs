@@ -261,6 +261,30 @@ impl<E: TextEmbedder> Stage01Pipeline<E> {
         Ok((evicted_wire, evicted_clusters, evicted_storylines))
     }
 
+    /// Read-only access to the validated source registry.
+    #[inline]
+    pub fn sources(&self) -> &SourceRegistry {
+        &self.sources
+    }
+
+    /// Read-only access to the validated ownership graph.
+    #[inline]
+    pub fn ownership(&self) -> &OwnershipGraph {
+        &self.ownership
+    }
+
+    /// Read-only access to the multilingual geographic normalizer.
+    #[inline]
+    pub fn geo(&self) -> &GeoNormalizer {
+        &self.geo
+    }
+
+    /// Read-only access to the configured text embedder.
+    #[inline]
+    pub fn embedder(&self) -> &E {
+        &self.embedder
+    }
+
     #[inline]
     pub fn cluster_count(&self) -> usize {
         self.clusterer.cluster_count()

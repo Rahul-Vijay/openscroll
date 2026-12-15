@@ -1,27 +1,69 @@
-//! OpenScroll Ingest Binary (Stages 01–03):
-//! RSS/HTML crawl → MinHash wire dedup → Multilingual clustering → Objective scoring → Grounded 60w synthesis.
+//! OpenScroll Ingest Binary (Stages 01–05):
+//! RSS/HTML crawl → MinHash wire dedup → Multilingual clustering → Objective scoring →
+//! Grounded 60w synthesis → Archive/Audit/Snapshot edition compiler.
+
+use std::future::Future;
+use std::pin::Pin;
 
 use mimalloc::MiMalloc;
 use openscroll_core::contracts::RawArticle;
 use openscroll_core::geo::GeoNormalizer;
-use openscroll_core::lint::verify_numeric_fidelity;
+use openscroll_core::lint::{Neutralizer, verify_numeric_fidelity};
 use openscroll_core::masker::EntityMasker;
 use openscroll_core::minhash::{DEFAULT_SHINGLE_WORDS, DEFAULT_WIRE_JACCARD_MIN, MinHashSig};
 use openscroll_core::registry::{OwnershipGraph, SourceRegistry};
 use openscroll_core::scoring::{
     ActionClass, ClusterScoreInput, OutletType, ScoringParams, score_cluster,
 };
-use openscroll_core::storyline::StorylineConfig;
+use openscroll_core::snapshot::LoadedEdition;
+use openscroll_core::storyline::{Storyline, StorylineConfig};
+use openscroll_ingest::archive::{ArchiveStore, InMemoryArchive};
+use openscroll_ingest::audit::{AuditDriftThresholds, DriftAuditLedger};
 use openscroll_ingest::cluster::ClusterConfig;
 use openscroll_ingest::dedup::{DedupDecision, WireDedupIndex, WireDoc};
+use openscroll_ingest::edition::{
+    EditionCompileConfig, EditionCompileContext, build_default_zoom_blocks, compile_edition,
+};
 use openscroll_ingest::embed::HashProjectionEmbedder;
 use openscroll_ingest::html::HtmlExtractor;
+use openscroll_ingest::llm::{LlmClient, LlmError, LlmRequest, LlmResponse};
 use openscroll_ingest::pipeline::{Stage01ArticleOutcome, Stage01Pipeline};
+use openscroll_ingest::synthesize::{BreakingGateConfig, SynthesisConfig};
 
 const SOURCES_YAML: &str = include_str!("../../../registries/sources.yaml");
 const OWNERSHIP_JSON: &str = include_str!("../../../registries/ownership_graph.json");
 const GEO_JSON: &str = include_str!("../../../registries/geo_aliases.json");
 const MASK_JSON: &str = include_str!("../../../registries/entity_mask_dict.json");
+const NEUTRAL_JSON: &str = include_str!("../../../registries/neutral_verbs.json");
+
+struct SmokeLlm;
+
+impl LlmClient for SmokeLlm {
+    fn complete<'a>(
+        &'a self,
+        request: &'a LlmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>> {
+        let system = request
+            .messages
+            .first()
+            .map(|message| message.content.as_str())
+            .unwrap_or("");
+        let content = if system.contains("rubric extractor") {
+            r#"{"domain_score":9.0,"population_scale":8.5,"action_class":"Enacted","evidence_score":8.8,"gravity_half_life_hours":8.0,"gravity_exponent":1.5}"#.to_string()
+        } else if system.contains("claim-matrix") {
+            r#"{"corroborated_facts":["The RBI cut the repo rate by 25 bps to 6.00 percent."],"unverified_claims":[],"official_counter_records":[],"evidence_gap":null,"claim_tracker_status":"Corroborated","outlet_framings":[]}"#.to_string()
+        } else {
+            r#"{"headline_neutral":"RBI cuts repo rate by 25 bps","summary_60w":"The Reserve Bank of India cut the repo rate by 25 basis points to 6.00 percent on Monday, a decision that lowers home loan interest costs for borrowers across the country while banks adjust deposit rates and lending terms for customers nationwide today, and financial planners review household budgets and savings plans carefully after the announcement."}"#.to_string()
+        };
+        Box::pin(async move {
+            Ok(LlmResponse {
+                content,
+                model: "offline-smoke".to_string(),
+                usage: None,
+            })
+        })
+    }
+}
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -30,17 +72,42 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("openscroll-ingest {}", env!("CARGO_PKG_VERSION"));
-        println!("Stages 01–03 batch worker (Crawl → Dedup → Cluster → Score → Synthesize)\n");
+        println!(
+            "Stages 01–05 batch worker (Crawl → Dedup → Cluster → Score → Synthesize → Edition)\n"
+        );
         println!("USAGE:\n  openscroll-ingest [--smoke-test]");
         println!("\nOPTIONS:");
         println!("  --smoke-test, --help, -h");
         println!("\nPIPELINE MODULES:");
-        println!("  feed     Async RSS 2.0 / Atom / RSS 1.0 poller with conditional GET and retries");
-        println!("  html     Streaming lol_html main-body & citation extractor with bumpalo arena");
-        println!("  dedup    32-band × 4-row MinHash LSH wire-copy deduplication pipeline");
-        println!("  embed    In-process ONNX BGE-M3 (ort + tokenizers) and offline hash embedders");
-        println!("  cluster  usearch I8/B1 HNSW event clustering with Δt ≤ 36h and NER merge guard");
-        println!("  pipeline End-to-end Stage 01 dedup → NER/geo → embed → HNSW → storyline worker");
+        println!(
+            "  feed       Async RSS 2.0 / Atom / RSS 1.0 poller with conditional GET and retries"
+        );
+        println!(
+            "  html       Streaming lol_html main-body & citation extractor with bumpalo arena"
+        );
+        println!("  dedup      32-band × 4-row MinHash LSH wire-copy deduplication pipeline");
+        println!(
+            "  embed      In-process ONNX BGE-M3 (ort + tokenizers) and offline hash embedders"
+        );
+        println!(
+            "  cluster    usearch I8/B1 HNSW event clustering with Δt ≤ 36h and NER merge guard"
+        );
+        println!(
+            "  pipeline   End-to-end Stage 01 dedup → NER/geo → embed → HNSW → storyline worker"
+        );
+        println!(
+            "  llm        Sandboxed OpenAI-compatible HTTP LLM client (temperature = 0, JSON mode)"
+        );
+        println!(
+            "  synthesize Stage 02/03 blind rubric scoring, breaking buffer, grounded 60w synthesis"
+        );
+        println!(
+            "  archive    PostgreSQL 17 + pgvector durable archive (sqlx) and in-memory store"
+        );
+        println!("  audit      Embedded DuckDB weekly drift audit ledger with Parquet export");
+        println!(
+            "  edition    End-to-end Stages 01–05 edition compiler and atomic rkyv snapshot writer"
+        );
         return;
     }
 
@@ -123,7 +190,10 @@ fn main() {
             citations: Vec::new(),
         };
         let b = RawArticle {
-            article_id: RawArticle::compute_id("indian_express_india", "https://ie.example/smoke-2"),
+            article_id: RawArticle::compute_id(
+                "indian_express_india",
+                "https://ie.example/smoke-2",
+            ),
             source_id: "indian_express_india".to_string(),
             url: "https://ie.example/smoke-2".to_string(),
             lang: "en".to_string(),
@@ -145,8 +215,110 @@ fn main() {
     })()
     .unwrap_or(false);
 
+    let m3_edition_ok = (|| -> Option<bool> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        runtime.block_on(async {
+            let sources = SourceRegistry::from_yaml_str(SOURCES_YAML).ok()?;
+            let ownership = OwnershipGraph::from_json_str(OWNERSHIP_JSON).ok()?;
+            let geo = GeoNormalizer::from_json_str(GEO_JSON).ok()?;
+            let pipeline_masker = EntityMasker::from_json_str(MASK_JSON).ok()?;
+            let neutralizer = Neutralizer::from_json_str(NEUTRAL_JSON).ok()?;
+            let mut pipeline = Stage01Pipeline::new(
+                sources,
+                ownership,
+                geo,
+                pipeline_masker,
+                HashProjectionEmbedder::new(256),
+                ClusterConfig {
+                    dims: 256,
+                    ..ClusterConfig::default()
+                },
+                StorylineConfig::default(),
+            )
+            .ok()?;
+            let a = RawArticle {
+                article_id: RawArticle::compute_id("rbi_press", "https://rbi.org.in/smoke-1"),
+                source_id: "rbi_press".to_string(),
+                url: "https://rbi.org.in/smoke-1".to_string(),
+                lang: "en".to_string(),
+                published_at: 1_766_000_000,
+                title: "RBI cuts repo rate by 25 bps to 6.00%".to_string(),
+                body_text: wire_a.to_string(),
+                citations: Vec::new(),
+            };
+            let b = RawArticle {
+                article_id: RawArticle::compute_id(
+                    "indian_express_india",
+                    "https://ie.example/smoke-2",
+                ),
+                source_id: "indian_express_india".to_string(),
+                url: "https://ie.example/smoke-2".to_string(),
+                lang: "en".to_string(),
+                published_at: 1_766_000_300,
+                title: "RBI cuts repo rate by 25 bps to 6.00%".to_string(),
+                body_text: wire_b.to_string(),
+                citations: Vec::new(),
+            };
+            pipeline.ingest_article(a).ok()?;
+            pipeline.ingest_article(b).ok()?;
+            pipeline.sync_storylines().ok()?;
+            let clusters = pipeline.export_clusters().ok()?;
+            let storylines: Vec<Storyline> = pipeline.storylines().into_iter().cloned().collect();
+
+            let archive = InMemoryArchive::new();
+            let mut ledger = DriftAuditLedger::open_in_memory().ok()?;
+            let masker = EntityMasker::from_json_str(MASK_JSON).ok()?;
+            let llm = SmokeLlm;
+            let embedder = HashProjectionEmbedder::new(256);
+            let blocks = build_default_zoom_blocks(pipeline.geo());
+            let config = EditionCompileConfig {
+                edition_id: 1,
+                now_unix: 1_766_000_400,
+                blocks,
+                breaking_gate: BreakingGateConfig::default(),
+                scoring_params: ScoringParams::default(),
+                synthesis_config: SynthesisConfig::default(),
+            };
+            let output = {
+                let mut context = EditionCompileContext {
+                    sources: pipeline.sources(),
+                    ownership: pipeline.ownership(),
+                    masker: &masker,
+                    neutralizer: &neutralizer,
+                    llm: &llm,
+                    embedder: &embedder,
+                    archive: &archive,
+                    audit_ledger: &mut ledger,
+                    config: &config,
+                };
+                compile_edition(&clusters, &storylines, &mut context)
+                    .await
+                    .ok()?
+            };
+            let snapshot_valid = LoadedEdition::from_snapshot(&output.snapshot).is_ok();
+            let archived_cards = archive.recent_story_cards(None, 16).await.ok()?;
+            let report = ledger
+                .compute_weekly_report(
+                    1_766_000_000,
+                    1_766_010_000,
+                    &AuditDriftThresholds::default(),
+                )
+                .ok()?;
+            Some(
+                snapshot_valid
+                    && !output.published_cards.is_empty()
+                    && archived_cards.len() == output.published_cards.len()
+                    && report.total_cards == output.published_cards.len() as u64,
+            )
+        })
+    })()
+    .unwrap_or(false);
+
     println!(
-        "openscroll-ingest smoke check: wire_jaccard={:.2} (dup={}) | lsh_dedup={} | html_extract={} | stage01_pipeline={} | s_obj={:.2} ({:?}) | numeric_lint={}",
+        "openscroll-ingest smoke check: wire_jaccard={:.2} (dup={}) | lsh_dedup={} | html_extract={} | stage01_pipeline={} | s_obj={:.2} ({:?}) | numeric_lint={} | m3_edition={}",
         sig_a.jaccard(&sig_b),
         sig_a.is_wire_duplicate(&sig_b, DEFAULT_WIRE_JACCARD_MIN),
         if dedup_ok { "PASS" } else { "FAIL" },
@@ -154,6 +326,7 @@ fn main() {
         if stage01_ok { "PASS" } else { "FAIL" },
         scored.s_obj,
         scored.verification_tier,
-        if lint_ok { "PASS" } else { "FAIL" }
+        if lint_ok { "PASS" } else { "FAIL" },
+        if m3_edition_ok { "PASS" } else { "FAIL" }
     );
 }
