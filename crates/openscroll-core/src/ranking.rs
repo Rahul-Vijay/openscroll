@@ -4,11 +4,13 @@
 
 pub const MAX_BLOCK_STORIES: usize = 128;
 pub const MAX_TOPICS: usize = 64;
+pub const MAX_SOURCE_NUDGES: usize = 12;
+pub const USER_PROFILE_BIN_BYTES: usize = 128;
 
 /// Fixed 128-byte user profile designed for zero-copy LMDB/redb mmap storage.
 /// `10,000,000 users × 128 bytes = 1.28 GB`.
 #[repr(C, align(64))]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserProfileBin {
     pub user_id: u64,
     /// Ordered Zoom-Stack geographic bitmasks (e.g. City → State → Country → SEA → World).
@@ -16,12 +18,12 @@ pub struct UserProfileBin {
     /// Private topic multipliers quantized as `value * 100` (e.g. 100 = 1.00×, clamped [30..180] for essential beats).
     pub topic_mults_q100: [u8; MAX_TOPICS],
     /// Private source nudges quantized as `value * 100` (clamped [-80..+80]).
-    pub source_nudges_q100: [i8; 12],
+    pub source_nudges_q100: [i8; MAX_SOURCE_NUDGES],
     pub persona_id: u16,
     pub lang_id: u16,
 }
 
-const _: () = assert!(core::mem::size_of::<UserProfileBin>() == 128);
+const _: () = assert!(core::mem::size_of::<UserProfileBin>() == USER_PROFILE_BIN_BYTES);
 
 impl Default for UserProfileBin {
     fn default() -> Self {
@@ -29,7 +31,7 @@ impl Default for UserProfileBin {
             user_id: 0,
             zoom_masks: [0; 5],
             topic_mults_q100: [100; MAX_TOPICS],
-            source_nudges_q100: [0; 12],
+            source_nudges_q100: [0; MAX_SOURCE_NUDGES],
             persona_id: 0,
             lang_id: 0,
         }
@@ -46,6 +48,91 @@ impl UserProfileBin {
         let min_q: i16 = if essential { 30 } else { 0 };
         let cur = i16::from(self.topic_mults_q100[topic_idx]);
         self.topic_mults_q100[topic_idx] = (cur + delta_q100).clamp(min_q, 180) as u8;
+    }
+
+    /// Update private outlet/source nudge strictly inside user's own sandbox (`∇_global = 0`).
+    /// Clamped to `[-80, +80]` (`±0.80×`); out-of-range slots are a safe no-op.
+    #[inline]
+    pub fn apply_source_nudge(&mut self, source_slot: usize, delta_q100: i16) {
+        if source_slot >= MAX_SOURCE_NUDGES {
+            return;
+        }
+        let cur = i16::from(self.source_nudges_q100[source_slot]);
+        self.source_nudges_q100[source_slot] = (cur + delta_q100).clamp(-80, 80) as i8;
+    }
+
+    /// Zero-allocation portable little-endian codec: packs exactly 128 bytes onto the stack.
+    #[inline]
+    pub fn to_le_bytes(&self) -> [u8; USER_PROFILE_BIN_BYTES] {
+        let mut out = [0u8; USER_PROFILE_BIN_BYTES];
+        out[..8].copy_from_slice(&self.user_id.to_le_bytes());
+        let mut offset = 8;
+        for mask in &self.zoom_masks {
+            out[offset..offset + 8].copy_from_slice(&mask.to_le_bytes());
+            offset += 8;
+        }
+        out[offset..offset + MAX_TOPICS].copy_from_slice(&self.topic_mults_q100);
+        offset += MAX_TOPICS;
+        for (dst, src) in out[offset..offset + MAX_SOURCE_NUDGES]
+            .iter_mut()
+            .zip(self.source_nudges_q100.iter())
+        {
+            *dst = *src as u8;
+        }
+        offset += MAX_SOURCE_NUDGES;
+        out[offset..offset + 2].copy_from_slice(&self.persona_id.to_le_bytes());
+        offset += 2;
+        out[offset..offset + 2].copy_from_slice(&self.lang_id.to_le_bytes());
+        out
+    }
+
+    /// Zero-allocation stack decode of a 128-byte little-endian record.
+    #[inline]
+    pub fn from_le_bytes(bytes: &[u8; USER_PROFILE_BIN_BYTES]) -> Self {
+        let mut uid_raw = [0u8; 8];
+        uid_raw.copy_from_slice(&bytes[..8]);
+        let user_id = u64::from_le_bytes(uid_raw);
+
+        let mut zoom_masks = [0u64; 5];
+        let mut offset = 8;
+        for mask in &mut zoom_masks {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&bytes[offset..offset + 8]);
+            *mask = u64::from_le_bytes(raw);
+            offset += 8;
+        }
+
+        let mut topic_mults_q100 = [0u8; MAX_TOPICS];
+        topic_mults_q100.copy_from_slice(&bytes[offset..offset + MAX_TOPICS]);
+        offset += MAX_TOPICS;
+
+        let mut source_nudges_q100 = [0i8; MAX_SOURCE_NUDGES];
+        for (i, slot) in source_nudges_q100.iter_mut().enumerate() {
+            *slot = bytes[offset + i] as i8;
+        }
+        offset += MAX_SOURCE_NUDGES;
+
+        let persona_id = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+        let lang_id = u16::from_le_bytes([bytes[offset + 2], bytes[offset + 3]]);
+
+        Self {
+            user_id,
+            zoom_masks,
+            topic_mults_q100,
+            source_nudges_q100,
+            persona_id,
+            lang_id,
+        }
+    }
+
+    /// Decode a borrowed LMDB/mmapped slice straight onto the stack, rejecting bad lengths.
+    #[inline]
+    pub fn from_slice(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != USER_PROFILE_BIN_BYTES {
+            return None;
+        }
+        let raw: &[u8; USER_PROFILE_BIN_BYTES] = bytes.try_into().ok()?;
+        Some(Self::from_le_bytes(raw))
     }
 }
 
@@ -228,5 +315,59 @@ mod tests {
         assert!(out[0].pinned_emergency);
         // Story 101 must be excluded because controversy_id 7 already filled
         assert!(out.iter().all(|s| s.story_id != 101));
+    }
+
+    #[test]
+    fn user_profile_bin_le_codec_round_trip_and_length_rejection() {
+        let mut profile = UserProfileBin {
+            user_id: 0x0123_4567_89AB_CDEF,
+            zoom_masks: [
+                0x1111_2222_3333_4444,
+                0x5555_6666_7777_8888,
+                0x9999_AAAA_BBBB_CCCC,
+                0xDDDD_EEEE_FFFF_0001,
+                0x0203_0405_0607_0809,
+            ],
+            persona_id: 0xBEEF,
+            lang_id: 0xCAFE,
+            ..UserProfileBin::default()
+        };
+        profile.topic_mults_q100[0] = 30;
+        profile.topic_mults_q100[7] = 180;
+        profile.topic_mults_q100[63] = 123;
+        profile.source_nudges_q100[0] = -80;
+        profile.source_nudges_q100[11] = 80;
+
+        let encoded: [u8; USER_PROFILE_BIN_BYTES] = profile.to_le_bytes();
+        assert_eq!(encoded.len(), 128);
+        let decoded = UserProfileBin::from_le_bytes(&encoded);
+        assert_eq!(decoded, profile);
+
+        let via_slice = UserProfileBin::from_slice(&encoded).expect("exact 128-byte slice decodes");
+        assert_eq!(via_slice, profile);
+
+        assert!(UserProfileBin::from_slice(&encoded[..127]).is_none());
+        assert!(UserProfileBin::from_slice(&[]).is_none());
+        let mut oversized = [0u8; USER_PROFILE_BIN_BYTES + 1];
+        oversized[..USER_PROFILE_BIN_BYTES].copy_from_slice(&encoded);
+        assert!(UserProfileBin::from_slice(&oversized).is_none());
+    }
+
+    #[test]
+    fn apply_source_nudge_clamps_to_pm_80_and_ignores_bad_slot() {
+        let mut profile = UserProfileBin::default();
+        profile.apply_source_nudge(0, 125);
+        assert_eq!(profile.source_nudges_q100[0], 80);
+        profile.apply_source_nudge(0, -300);
+        assert_eq!(profile.source_nudges_q100[0], -80);
+        profile.apply_source_nudge(11, 30);
+        profile.apply_source_nudge(11, 30);
+        assert_eq!(profile.source_nudges_q100[11], 60);
+        profile.apply_source_nudge(11, 30);
+        assert_eq!(profile.source_nudges_q100[11], 80);
+        let snapshot = profile;
+        profile.apply_source_nudge(MAX_SOURCE_NUDGES, 50);
+        profile.apply_source_nudge(usize::MAX, -50);
+        assert_eq!(profile, snapshot);
     }
 }
