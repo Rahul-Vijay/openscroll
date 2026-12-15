@@ -3,5 +3,6 @@
 
 pub mod cluster;
 pub mod dedup;
+pub mod embed;
 pub mod feed;
 pub mod html;

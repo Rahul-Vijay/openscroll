@@ -15,6 +15,6 @@ feed-rs.workspace = true
 lol_html.workspace = true
 bumpalo.workspace = true
 usearch.workspace = true
-
-[dev-dependencies]
 xxhash-rust.workspace = true
+tokenizers.workspace = true
+ort.workspace = true
