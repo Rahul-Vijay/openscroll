@@ -3,6 +3,7 @@ pub mod geo;
 pub mod lint;
 pub mod masker;
 pub mod minhash;
+pub mod ner;
 pub mod ranking;
 pub mod registry;
 pub mod scoring;
