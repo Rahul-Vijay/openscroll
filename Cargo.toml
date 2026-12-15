@@ -26,6 +26,8 @@ axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "signal", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate"] }
 feed-rs = "2"
+lol_html = "2"
+bumpalo = { version = "3", features = ["collections"] }
 
 [profile.release]
 opt-level = 3
