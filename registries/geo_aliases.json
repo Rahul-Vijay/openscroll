@@ -1,0 +1,306 @@
+{
+  "version": 1,
+  "description": "Canonical OpenScroll geographic hierarchy, bit assignments, and multilingual aliases for India, Southeast Asia, and World.",
+  "regions": {
+    "WORLD": {
+      "bit_index": 0,
+      "parent": null,
+      "display_name": "World",
+      "aliases": [
+        "World",
+        "Worldwide",
+        "दुनिया",
+        "विश्व",
+        "世界",
+        "โลก",
+        "Dunia",
+        "Thế giới"
+      ]
+    },
+    "IN": {
+      "bit_index": 1,
+      "parent": null,
+      "display_name": "India",
+      "aliases": [
+        "India",
+        "Bharat",
+        "भारत",
+        "இந்தியா",
+        "ভারত",
+        "ভাৰত",
+        "ഇന്ത്യ",
+        "ಭಾರತ"
+      ]
+    },
+    "IN-KA": {
+      "bit_index": 2,
+      "parent": "IN",
+      "display_name": "Karnataka",
+      "aliases": [
+        "Karnataka",
+        "कर्नाटक",
+        "ಕರ್ನಾಟಕ",
+        "கர்நாடகா"
+      ]
+    },
+    "IN-KA-BLR": {
+      "bit_index": 3,
+      "parent": "IN-KA",
+      "display_name": "Bengaluru",
+      "aliases": [
+        "Bengaluru",
+        "Bangalore",
+        "BLR",
+        "बेंगलुरु",
+        "बैंगलोर",
+        "ಬೆಂಗಳೂರು",
+        "பெங்களூரு"
+      ]
+    },
+    "IN-MH": {
+      "bit_index": 4,
+      "parent": "IN",
+      "display_name": "Maharashtra",
+      "aliases": [
+        "Maharashtra",
+        "महाराष्ट्र",
+        "ಮಹಾರಾಷ್ಟ್ರ",
+        "மகாராஷ்டிரா"
+      ]
+    },
+    "IN-MH-BOM": {
+      "bit_index": 5,
+      "parent": "IN-MH",
+      "display_name": "Mumbai",
+      "aliases": [
+        "Mumbai",
+        "Bombay",
+        "मुंबई",
+        "बंबई",
+        "ಮುಂಬೈ",
+        "மும்பை"
+      ]
+    },
+    "IN-MH-PNQ": {
+      "bit_index": 6,
+      "parent": "IN-MH",
+      "display_name": "Pune",
+      "aliases": [
+        "Pune",
+        "Poona",
+        "पुणे",
+        "ಪುಣೆ",
+        "புனே"
+      ]
+    },
+    "IN-DL": {
+      "bit_index": 7,
+      "parent": "IN",
+      "display_name": "Delhi",
+      "aliases": [
+        "Delhi",
+        "New Delhi",
+        "NCR",
+        "दिल्ली",
+        "नई दिल्ली"
+      ]
+    },
+    "IN-TN": {
+      "bit_index": 8,
+      "parent": "IN",
+      "display_name": "Tamil Nadu",
+      "aliases": [
+        "Tamil Nadu",
+        "Tamilnadu",
+        "தமிழ்நாடு",
+        "तमिलनाडु"
+      ]
+    },
+    "IN-TN-MAA": {
+      "bit_index": 9,
+      "parent": "IN-TN",
+      "display_name": "Chennai",
+      "aliases": [
+        "Chennai",
+        "Madras",
+        "சென்னை",
+        "चेन्नई"
+      ]
+    },
+    "IN-KL": {
+      "bit_index": 10,
+      "parent": "IN",
+      "display_name": "Kerala",
+      "aliases": [
+        "Kerala",
+        "കേരളം",
+        "केरल",
+        "Kochi",
+        "Cochin",
+        "Thiruvananthapuram",
+        "Trivandrum"
+      ]
+    },
+    "IN-WB": {
+      "bit_index": 11,
+      "parent": "IN",
+      "display_name": "West Bengal",
+      "aliases": [
+        "West Bengal",
+        "पश्चिम बंगाल",
+        "পশ্চিমবঙ্গ"
+      ]
+    },
+    "IN-WB-CCU": {
+      "bit_index": 12,
+      "parent": "IN-WB",
+      "display_name": "Kolkata",
+      "aliases": [
+        "Kolkata",
+        "Calcutta",
+        "কলকাতা",
+        "कोलकाता"
+      ]
+    },
+    "IN-TS": {
+      "bit_index": 13,
+      "parent": "IN",
+      "display_name": "Telangana",
+      "aliases": [
+        "Telangana",
+        "तेलंगाना",
+        "తెలంగాణ"
+      ]
+    },
+    "IN-TS-HYD": {
+      "bit_index": 14,
+      "parent": "IN-TS",
+      "display_name": "Hyderabad",
+      "aliases": [
+        "Hyderabad",
+        "हैदराबाद",
+        "హైదరాబాద్"
+      ]
+    },
+    "IN-AS": {
+      "bit_index": 15,
+      "parent": "IN",
+      "display_name": "Assam",
+      "aliases": [
+        "Assam",
+        "Asom",
+        "असम",
+        "অসম",
+        "Guwahati",
+        "Gauhati",
+        "गुवाहाटी",
+        "গুৱাহাটী"
+      ]
+    },
+    "SEA": {
+      "bit_index": 16,
+      "parent": null,
+      "display_name": "Southeast Asia",
+      "aliases": [
+        "Southeast Asia",
+        "South East Asia",
+        "South-East Asia",
+        "ASEAN",
+        "Đông Nam Á"
+      ]
+    },
+    "SEA-SG": {
+      "bit_index": 17,
+      "parent": "SEA",
+      "display_name": "Singapore",
+      "aliases": [
+        "Singapore",
+        "Singapura",
+        "新加坡",
+        "சிங்கப்பூர்"
+      ]
+    },
+    "SEA-MY": {
+      "bit_index": 18,
+      "parent": "SEA",
+      "display_name": "Malaysia",
+      "aliases": [
+        "Malaysia",
+        "Malaya",
+        "मलेशिया",
+        "மலேசியா"
+      ]
+    },
+    "SEA-MY-KUL": {
+      "bit_index": 19,
+      "parent": "SEA-MY",
+      "display_name": "Kuala Lumpur",
+      "aliases": [
+        "Kuala Lumpur",
+        "KL"
+      ]
+    },
+    "SEA-MY-SBH": {
+      "bit_index": 20,
+      "parent": "SEA-MY",
+      "display_name": "Sabah",
+      "aliases": [
+        "Sabah",
+        "Kota Kinabalu"
+      ]
+    },
+    "SEA-ID": {
+      "bit_index": 21,
+      "parent": "SEA",
+      "display_name": "Indonesia",
+      "aliases": [
+        "Indonesia",
+        "इंडोनेशिया",
+        "อินโดนีเซีย"
+      ]
+    },
+    "SEA-ID-JKT": {
+      "bit_index": 22,
+      "parent": "SEA-ID",
+      "display_name": "Jakarta",
+      "aliases": [
+        "Jakarta",
+        "DKI Jakarta"
+      ]
+    },
+    "SEA-VN": {
+      "bit_index": 23,
+      "parent": "SEA",
+      "display_name": "Vietnam",
+      "aliases": [
+        "Vietnam",
+        "Viet Nam",
+        "Việt Nam",
+        "Hanoi",
+        "Hà Nội",
+        "Ho Chi Minh City",
+        "Saigon"
+      ]
+    },
+    "SEA-TH": {
+      "bit_index": 24,
+      "parent": "SEA",
+      "display_name": "Thailand",
+      "aliases": [
+        "Thailand",
+        "Bangkok",
+        "กรุงเทพมหานคร"
+      ]
+    },
+    "SEA-PH": {
+      "bit_index": 25,
+      "parent": "SEA",
+      "display_name": "Philippines",
+      "aliases": [
+        "Philippines",
+        "Manila",
+        "Metro Manila"
+      ]
+    }
+  }
+}
