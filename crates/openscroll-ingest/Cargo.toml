@@ -7,4 +7,11 @@ license.workspace = true
 [dependencies]
 mimalloc.workspace = true
 openscroll-core = { path = "../openscroll-core" }
+serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+feed-rs.workspace = true
+
+[dev-dependencies]
+xxhash-rust.workspace = true
