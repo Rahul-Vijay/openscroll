@@ -1,0 +1,336 @@
+{
+  "version": 1,
+  "description": "Stage 02 blind entity masker registry: political parties/coalitions, media outlets/wires, and partisan camp terms for India and Southeast Asia.",
+  "entities": [
+    {
+      "canonical_id": "bjp",
+      "category": "party",
+      "aliases": [
+        "BJP",
+        "Bharatiya Janata Party",
+        "NDA"
+      ]
+    },
+    {
+      "canonical_id": "inc",
+      "category": "party",
+      "aliases": [
+        "INC",
+        "Indian National Congress",
+        "Congress",
+        "INDIA bloc"
+      ]
+    },
+    {
+      "canonical_id": "aap",
+      "category": "party",
+      "aliases": [
+        "AAP",
+        "Aam Aadmi Party"
+      ]
+    },
+    {
+      "canonical_id": "dmk",
+      "category": "party",
+      "aliases": [
+        "DMK",
+        "Dravida Munnetra Kazhagam"
+      ]
+    },
+    {
+      "canonical_id": "aiadmk",
+      "category": "party",
+      "aliases": [
+        "AIADMK"
+      ]
+    },
+    {
+      "canonical_id": "tmc",
+      "category": "party",
+      "aliases": [
+        "TMC",
+        "Trinamool Congress",
+        "AITC"
+      ]
+    },
+    {
+      "canonical_id": "shiv_sena",
+      "category": "party",
+      "aliases": [
+        "Shiv Sena"
+      ]
+    },
+    {
+      "canonical_id": "ncp",
+      "category": "party",
+      "aliases": [
+        "NCP"
+      ]
+    },
+    {
+      "canonical_id": "jdu",
+      "category": "party",
+      "aliases": [
+        "JD(U)",
+        "Janata Dal (United)"
+      ]
+    },
+    {
+      "canonical_id": "rjd",
+      "category": "party",
+      "aliases": [
+        "RJD"
+      ]
+    },
+    {
+      "canonical_id": "sp",
+      "category": "party",
+      "aliases": [
+        "SP",
+        "Samajwadi Party"
+      ]
+    },
+    {
+      "canonical_id": "cpim",
+      "category": "party",
+      "aliases": [
+        "CPI(M)"
+      ]
+    },
+    {
+      "canonical_id": "tdp",
+      "category": "party",
+      "aliases": [
+        "TDP"
+      ]
+    },
+    {
+      "canonical_id": "ysrcp",
+      "category": "party",
+      "aliases": [
+        "YSRCP"
+      ]
+    },
+    {
+      "canonical_id": "brs",
+      "category": "party",
+      "aliases": [
+        "BRS"
+      ]
+    },
+    {
+      "canonical_id": "pap",
+      "category": "party",
+      "aliases": [
+        "PAP",
+        "People's Action Party"
+      ]
+    },
+    {
+      "canonical_id": "workers_party",
+      "category": "party",
+      "aliases": [
+        "Workers' Party"
+      ]
+    },
+    {
+      "canonical_id": "umno",
+      "category": "party",
+      "aliases": [
+        "UMNO"
+      ]
+    },
+    {
+      "canonical_id": "pkr",
+      "category": "party",
+      "aliases": [
+        "PKR"
+      ]
+    },
+    {
+      "canonical_id": "pas",
+      "category": "party",
+      "aliases": [
+        "PAS"
+      ]
+    },
+    {
+      "canonical_id": "dap",
+      "category": "party",
+      "aliases": [
+        "DAP"
+      ]
+    },
+    {
+      "canonical_id": "pdi_p",
+      "category": "party",
+      "aliases": [
+        "PDI-P"
+      ]
+    },
+    {
+      "canonical_id": "gerindra",
+      "category": "party",
+      "aliases": [
+        "Gerindra"
+      ]
+    },
+    {
+      "canonical_id": "golkar",
+      "category": "party",
+      "aliases": [
+        "Golkar"
+      ]
+    },
+    {
+      "canonical_id": "the_hindu",
+      "category": "outlet",
+      "aliases": [
+        "The Hindu"
+      ]
+    },
+    {
+      "canonical_id": "indian_express",
+      "category": "outlet",
+      "aliases": [
+        "The Indian Express",
+        "Indian Express"
+      ]
+    },
+    {
+      "canonical_id": "livemint",
+      "category": "outlet",
+      "aliases": [
+        "LiveMint",
+        "Mint"
+      ]
+    },
+    {
+      "canonical_id": "deccan_herald",
+      "category": "outlet",
+      "aliases": [
+        "Deccan Herald"
+      ]
+    },
+    {
+      "canonical_id": "assam_tribune",
+      "category": "outlet",
+      "aliases": [
+        "The Assam Tribune",
+        "Assam Tribune"
+      ]
+    },
+    {
+      "canonical_id": "cna",
+      "category": "outlet",
+      "aliases": [
+        "Channel NewsAsia",
+        "CNA"
+      ]
+    },
+    {
+      "canonical_id": "nikkei_asia",
+      "category": "outlet",
+      "aliases": [
+        "Nikkei Asia"
+      ]
+    },
+    {
+      "canonical_id": "toi",
+      "category": "outlet",
+      "aliases": [
+        "The Times of India",
+        "Times of India",
+        "TOI"
+      ]
+    },
+    {
+      "canonical_id": "hindustan_times",
+      "category": "outlet",
+      "aliases": [
+        "Hindustan Times"
+      ]
+    },
+    {
+      "canonical_id": "ndtv",
+      "category": "outlet",
+      "aliases": [
+        "NDTV"
+      ]
+    },
+    {
+      "canonical_id": "republic_tv",
+      "category": "outlet",
+      "aliases": [
+        "Republic TV"
+      ]
+    },
+    {
+      "canonical_id": "pti",
+      "category": "outlet",
+      "aliases": [
+        "Press Trust of India",
+        "PTI"
+      ]
+    },
+    {
+      "canonical_id": "ani",
+      "category": "outlet",
+      "aliases": [
+        "Asian News International",
+        "ANI"
+      ]
+    },
+    {
+      "canonical_id": "reuters",
+      "category": "outlet",
+      "aliases": [
+        "Reuters"
+      ]
+    },
+    {
+      "canonical_id": "ap",
+      "category": "outlet",
+      "aliases": [
+        "Associated Press",
+        "AP"
+      ]
+    },
+    {
+      "canonical_id": "straits_times",
+      "category": "outlet",
+      "aliases": [
+        "The Straits Times",
+        "Straits Times"
+      ]
+    },
+    {
+      "canonical_id": "right_wing",
+      "category": "camp",
+      "aliases": [
+        "right-wing"
+      ]
+    },
+    {
+      "canonical_id": "left_wing",
+      "category": "camp",
+      "aliases": [
+        "left-wing"
+      ]
+    },
+    {
+      "canonical_id": "far_right",
+      "category": "camp",
+      "aliases": [
+        "far-right"
+      ]
+    },
+    {
+      "canonical_id": "far_left",
+      "category": "camp",
+      "aliases": [
+        "far-left"
+      ]
+    }
+  ]
+}
