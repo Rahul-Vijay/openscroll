@@ -137,6 +137,7 @@ impl<E: TextEmbedder> Stage01Pipeline<E> {
             .ok_or_else(|| RegistryError::UnknownSource(article.source_id.clone()))?;
         let parent_group = source.parent_group.clone();
         let source_region = source.region_id.clone();
+        let is_official_primary = source.outlet_type == OutletType::OfficialPrimary;
 
         let prepared = prepare_article_text(
             &article.title,
@@ -171,8 +172,18 @@ impl<E: TextEmbedder> Stage01Pipeline<E> {
             }
         };
 
+        let title_geo = self.geo.extract(&article.title);
         let geo_extraction = self.geo.extract(&prepared);
-        let geo_scope = if geo_extraction.region_ids.is_empty() {
+        let geo_scope = if is_official_primary && title_geo.primary_region.is_none() {
+            // Nationwide official circulars/advisories whose headline names no specific
+            // state or city must stay at the regulator's registered national scope even if
+            // body tables or annexures list regional office addresses.
+            GeoScope {
+                primary_region: source_region.clone(),
+                region_ids: vec![source_region.clone()],
+                geo_mask: self.geo.region_mask(&source_region).unwrap_or(0),
+            }
+        } else if geo_extraction.region_ids.is_empty() {
             GeoScope {
                 primary_region: source_region.clone(),
                 region_ids: vec![source_region.clone()],
@@ -542,6 +553,70 @@ mod tests {
         assert_eq!(evicted_storylines, 3);
         assert_eq!(pipeline.cluster_count(), 1);
         assert!(pipeline.storylines().is_empty());
+    }
+
+    #[test]
+    fn official_primary_nationwide_circular_keeps_national_scope_while_titled_state_advisory_stays_regional()
+    {
+        let mut pipeline = build_pipeline();
+        let t0 = 1_766_000_000;
+
+        let circular = make_article(
+            "rbi_press",
+            "https://rbi.org.in/press/cancels-36-nbfc",
+            t0,
+            "RBI cancels Certificate of Registration of 36 NBFCs",
+            "The Reserve Bank of India cancelled the Certificate of Registration of 36 non-banking financial companies, including registered offices in Kolkata and Mumbai, per the annexure addresses.",
+        );
+        let circular_cluster_id = match pipeline.ingest_article(circular).expect("circular") {
+            Stage01ArticleOutcome::Clustered {
+                decision: ClusterDecision::NewCluster { cluster_id },
+                ..
+            } => cluster_id,
+            other => panic!("expected new RBI circular cluster, got {other:?}"),
+        };
+
+        let advisory = make_article(
+            "rbi_press",
+            "https://rbi.org.in/press/flood-relief-assam",
+            t0 + 48 * 3600,
+            "Official flood relief advisory for Assam",
+            "The Reserve Bank of India issued operational relief measures for bank branches and lenders across flood-affected districts of Assam.",
+        );
+        let advisory_cluster_id = match pipeline.ingest_article(advisory).expect("advisory") {
+            Stage01ArticleOutcome::Clustered {
+                decision: ClusterDecision::NewCluster { cluster_id },
+                ..
+            } => cluster_id,
+            other => panic!("expected new RBI advisory cluster, got {other:?}"),
+        };
+
+        let exported = pipeline.export_clusters().expect("export clusters");
+        let circular_cluster = exported
+            .iter()
+            .find(|cluster| cluster.cluster_id == circular_cluster_id)
+            .expect("circular cluster");
+        assert_eq!(circular_cluster.geo_scope.primary_region, "IN");
+        assert_eq!(
+            circular_cluster.geo_scope.region_ids,
+            vec!["IN".to_string()]
+        );
+        let national_bit = pipeline
+            .geo()
+            .region_bit("IN")
+            .expect("IN region bit exists");
+        let kolkata_bit = pipeline
+            .geo()
+            .region_bit("IN-WB-CCU")
+            .expect("Kolkata region bit exists");
+        assert_ne!(circular_cluster.geo_scope.geo_mask & national_bit, 0);
+        assert_eq!(circular_cluster.geo_scope.geo_mask & kolkata_bit, 0);
+
+        let advisory_cluster = exported
+            .iter()
+            .find(|cluster| cluster.cluster_id == advisory_cluster_id)
+            .expect("advisory cluster");
+        assert_eq!(advisory_cluster.geo_scope.primary_region, "IN-AS");
     }
 
     #[test]
