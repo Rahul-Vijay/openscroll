@@ -28,6 +28,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 feed-rs = "2"
 lol_html = "2"
 bumpalo = { version = "3", features = ["collections"] }
+usearch = { version = "2.26", default-features = false }
 
 [profile.release]
 opt-level = 3

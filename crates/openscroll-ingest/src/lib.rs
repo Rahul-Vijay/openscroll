@@ -1,6 +1,7 @@
 //! OpenScroll ingestion primitives (Stage 01):
 //! async RSS/Atom polling, streaming HTML extraction, and MinHash wire-copy deduplication.
 
+pub mod cluster;
 pub mod dedup;
 pub mod feed;
 pub mod html;
