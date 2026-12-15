@@ -6,4 +6,5 @@ pub mod dedup;
 pub mod embed;
 pub mod feed;
 pub mod html;
+pub mod llm;
 pub mod pipeline;
