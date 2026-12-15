@@ -511,6 +511,17 @@ impl GeoNormalizer {
             .map(|&idx| self.regions[idx].ancestor_mask)
     }
 
+    /// Returns the single-bit mask (`1u64 << bit_index`) for `canonical_region` without
+    /// parent ancestor bits. Use this for Zoom-Stack block routing and `UserProfileBin`
+    /// emergency-pin masks against ancestor-propagated story `geo_mask` values so national
+    /// stories do not leak into hyperlocal city/state blocks.
+    #[inline]
+    pub fn region_bit(&self, canonical_region: &str) -> Option<u64> {
+        self.region_index
+            .get(canonical_region)
+            .map(|&idx| 1u64 << self.regions[idx].bit_index)
+    }
+
     /// Scans `text` left-to-right and invokes `on_match(rule_idx, byte_start, byte_end)` for
     /// every boundary-valid, non-overlapping alias match.
     fn scan_matches<F>(&self, text: &str, mut on_match: F)
@@ -697,6 +708,41 @@ mod tests {
             Some((1 << 20) | (1 << 18) | (1 << 16))
         );
         assert_eq!(geo.region_mask("UNKNOWN"), None);
+    }
+
+    #[test]
+    fn region_bit_isolates_hyperlocal_blocks_while_rolling_up_to_ancestors() {
+        let geo = normalizer();
+        let assam_bit = geo.region_bit("IN-AS").expect("IN-AS");
+        let blr_bit = geo.region_bit("IN-KA-BLR").expect("IN-KA-BLR");
+        let india_bit = geo.region_bit("IN").expect("IN");
+        let sea_bit = geo.region_bit("SEA").expect("SEA");
+        let world_bit = geo.region_bit("WORLD").expect("WORLD");
+        let bits = [assam_bit, blr_bit, india_bit, sea_bit, world_bit];
+        for (i, &bit) in bits.iter().enumerate() {
+            assert_eq!(bit.count_ones(), 1);
+            for (j, &other) in bits.iter().enumerate() {
+                if i != j {
+                    assert_eq!(bit & other, 0);
+                }
+            }
+        }
+
+        let assam_mask = geo.region_mask("IN-AS").expect("IN-AS mask");
+        assert_ne!(assam_mask & assam_bit, 0);
+        assert_ne!(assam_mask & india_bit, 0);
+        // `WORLD` is a sibling root in registries/geo_aliases.json rather than an ancestor of
+        // `IN`, so rolling up to `IN` does not set the `WORLD` bit.
+        assert_eq!(assam_mask & world_bit, 0);
+        assert_eq!(assam_mask & blr_bit, 0);
+        assert_eq!(assam_mask & sea_bit, 0);
+
+        let india_mask = geo.region_mask("IN").expect("IN mask");
+        assert_ne!(india_mask & india_bit, 0);
+        assert_eq!(india_mask & assam_bit, 0);
+        assert_eq!(india_mask & blr_bit, 0);
+
+        assert_eq!(geo.region_bit("UNKNOWN"), None);
     }
 
     #[test]
