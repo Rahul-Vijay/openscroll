@@ -3,6 +3,7 @@
 
 use std::hint::black_box;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use mimalloc::MiMalloc;
@@ -11,6 +12,7 @@ use openscroll_core::ranking::{
 };
 use openscroll_core::snapshot::LoadedEdition;
 use openscroll_serve::demo::build_demo_edition;
+use openscroll_serve::profile_store::{LmdbProfileConfig, LmdbProfileStore};
 use openscroll_serve::server::{AppState, build_router};
 
 #[global_allocator]
@@ -48,12 +50,15 @@ fn print_help() {
     println!("Stages 04–06 bare-metal edge feed server\n");
     println!("USAGE:");
     println!("  openscroll-serve [--bench]");
-    println!("  openscroll-serve serve [--bind 127.0.0.1:8080] [--snapshot /path/to/edition.rkyv]");
+    println!(
+        "  openscroll-serve serve [--bind 127.0.0.1:8080] [--snapshot /path/to/edition.rkyv] [--profile-db /path/to/profiles]"
+    );
 }
 
-fn parse_serve_args(args: &[String]) -> Result<(String, Option<PathBuf>), String> {
+fn parse_serve_args(args: &[String]) -> Result<(String, Option<PathBuf>, Option<PathBuf>), String> {
     let mut bind = "127.0.0.1:8080".to_string();
     let mut snapshot: Option<PathBuf> = None;
+    let mut profile_db: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -73,12 +78,20 @@ fn parse_serve_args(args: &[String]) -> Result<(String, Option<PathBuf>), String
             snapshot = Some(PathBuf::from(value));
         } else if let Some(value) = arg.strip_prefix("--snapshot=") {
             snapshot = Some(PathBuf::from(value));
+        } else if arg == "--profile-db" {
+            i += 1;
+            let value = args
+                .get(i)
+                .ok_or_else(|| "--profile-db requires a directory value".to_string())?;
+            profile_db = Some(PathBuf::from(value));
+        } else if let Some(value) = arg.strip_prefix("--profile-db=") {
+            profile_db = Some(PathBuf::from(value));
         } else {
             return Err(format!("unknown serve argument: {arg}"));
         }
         i += 1;
     }
-    Ok((bind, snapshot))
+    Ok((bind, snapshot, profile_db))
 }
 
 async fn shutdown_signal() {
@@ -86,7 +99,7 @@ async fn shutdown_signal() {
 }
 
 fn run_serve(args: &[String]) -> Result<(), String> {
-    let (bind, snapshot_path) = parse_serve_args(args)?;
+    let (bind, snapshot_path, profile_db) = parse_serve_args(args)?;
     let edition = match snapshot_path.as_deref() {
         Some(path) => LoadedEdition::from_file(path)
             .map_err(|err| format!("failed to load snapshot {}: {err}", path.display()))?,
@@ -96,7 +109,14 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 .map_err(|err| format!("failed to build demo edition: {err}"))?
         }
     };
-    let state = AppState::new(edition, snapshot_path);
+    let state = match profile_db {
+        Some(dir) => {
+            let store = LmdbProfileStore::open(&dir, LmdbProfileConfig::default())
+                .map_err(|err| format!("failed to open profile db {}: {err}", dir.display()))?;
+            AppState::with_profile_store(edition, snapshot_path, Arc::new(store))
+        }
+        None => AppState::new(edition, snapshot_path),
+    };
     let app = build_router(state);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

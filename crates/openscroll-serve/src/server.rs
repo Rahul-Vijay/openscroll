@@ -10,12 +10,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use openscroll_core::contracts::FRAMING_DIVERGENCE_THRESHOLD;
-use openscroll_core::ranking::{MAX_BLOCK_STORIES, MAX_TOPICS, UserProfileBin};
+use openscroll_core::ranking::{
+    MAX_BLOCK_STORIES, MAX_SOURCE_NUDGES, MAX_TOPICS, UserProfileBin,
+};
 use openscroll_core::snapshot::{
     ArchivedCardSnapshot, ArchivedZoomBlockSnapshot, LoadedEdition, SnapshotError, WhyRankedTrace,
     build_why_ranked_trace, rank_archived_block, verification_tier_from_u8,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::profile_store::{InMemoryProfileStore, UserProfileStore};
 
 pub const DEFAULT_FEED_LIMIT: usize = 15;
 pub const MAX_FEED_LIMIT: usize = 50;
@@ -25,13 +29,27 @@ pub const DEFAULT_MMR_LAMBDA: f32 = 0.72;
 pub struct AppState {
     edition: Arc<ArcSwap<LoadedEdition>>,
     snapshot_path: Option<PathBuf>,
+    profiles: Arc<dyn UserProfileStore>,
 }
 
 impl AppState {
     pub fn new(edition: LoadedEdition, snapshot_path: Option<PathBuf>) -> Self {
+        Self::with_profile_store(
+            edition,
+            snapshot_path,
+            Arc::new(InMemoryProfileStore::new()),
+        )
+    }
+
+    pub fn with_profile_store(
+        edition: LoadedEdition,
+        snapshot_path: Option<PathBuf>,
+        profiles: Arc<dyn UserProfileStore>,
+    ) -> Self {
         Self {
             edition: Arc::new(ArcSwap::from_pointee(edition)),
             snapshot_path,
+            profiles,
         }
     }
 
@@ -78,6 +96,43 @@ pub struct HealthResponse {
     pub edition_id: u64,
     pub generated_at_unix: i64,
     pub block_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FeedbackRequest {
+    pub user_id: u64,
+    pub topic_idx: Option<usize>,
+    pub topic_delta_q100: Option<i16>,
+    pub essential: Option<bool>,
+    pub source_slot: Option<usize>,
+    pub source_delta_q100: Option<i16>,
+    pub zoom_masks: Option<[u64; 5]>,
+}
+
+fn serialize_topic_mults<S>(
+    mults: &[u8; MAX_TOPICS],
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeTuple;
+    let mut tuple = serializer.serialize_tuple(MAX_TOPICS)?;
+    for &mult in mults {
+        tuple.serialize_element(&mult)?;
+    }
+    tuple.end()
+}
+
+#[derive(Debug, Serialize)]
+pub struct FeedbackResponse {
+    pub user_id: u64,
+    #[serde(serialize_with = "serialize_topic_mults")]
+    pub topic_mults_q100: [u8; MAX_TOPICS],
+    pub source_nudges_q100: [i8; MAX_SOURCE_NUDGES],
+    pub zoom_masks: [u64; 5],
+    /// Always 0: feedback stays strictly inside this user's private profile (∇_global = 0).
+    pub global_gradient: u8,
 }
 
 #[derive(Debug, Serialize)]
@@ -272,17 +327,37 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
 async fn get_feed(
     State(state): State<AppState>,
     Query(query): Query<FeedQuery>,
-) -> Json<FeedResponse> {
+) -> Response {
     let limit = query
         .limit
         .unwrap_or(DEFAULT_FEED_LIMIT)
         .clamp(1, MAX_FEED_LIMIT);
     let include_trace = query.include_trace.unwrap_or(true);
     let geo_mask = query.geo_mask.unwrap_or(0);
-    let mut user = UserProfileBin::default();
-    if let Some(user_id) = query.user_id {
-        user.user_id = user_id;
-    }
+    let user = match query.user_id {
+        Some(user_id) => match state.profiles.get(user_id) {
+            Ok(Some(mut profile)) => {
+                profile.user_id = user_id;
+                profile
+            }
+            Ok(None) => UserProfileBin {
+                user_id,
+                ..UserProfileBin::default()
+            },
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        status: "error",
+                        error: err.to_string(),
+                        retained_edition_id: None,
+                    }),
+                )
+                    .into_response();
+            }
+        },
+        None => UserProfileBin::default(),
+    };
 
     let loaded = state.load_guard();
     let archived = loaded.archived();
@@ -312,6 +387,101 @@ async fn get_feed(
         include_trace,
         blocks,
     })
+    .into_response()
+}
+
+async fn post_profile_feedback(
+    State(state): State<AppState>,
+    Json(request): Json<FeedbackRequest>,
+) -> Response {
+    if let Some(topic_idx) = request.topic_idx
+        && topic_idx >= MAX_TOPICS
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                status: "error",
+                error: format!(
+                    "topic_idx {topic_idx} out of range (must be < {MAX_TOPICS})"
+                ),
+                retained_edition_id: None,
+            }),
+        )
+            .into_response();
+    }
+    if let Some(source_slot) = request.source_slot
+        && source_slot >= MAX_SOURCE_NUDGES
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                status: "error",
+                error: format!(
+                    "source_slot {source_slot} out of range (must be < {MAX_SOURCE_NUDGES})"
+                ),
+                retained_edition_id: None,
+            }),
+        )
+            .into_response();
+    }
+
+    let FeedbackRequest {
+        user_id,
+        topic_idx,
+        topic_delta_q100,
+        essential,
+        source_slot,
+        source_delta_q100,
+        zoom_masks,
+    } = request;
+    let profiles = Arc::clone(&state.profiles);
+    let result = tokio::task::spawn_blocking(move || {
+        let mut mutate = |profile: &mut UserProfileBin| {
+            if let Some(masks) = zoom_masks {
+                profile.zoom_masks = masks;
+            }
+            if let (Some(idx), Some(delta)) = (topic_idx, topic_delta_q100) {
+                profile.apply_private_feedback(idx, delta, essential.unwrap_or(false));
+            }
+            if let (Some(slot), Some(delta)) = (source_slot, source_delta_q100) {
+                profile.apply_source_nudge(slot, delta);
+            }
+        };
+        profiles.update_or_create(user_id, &mut mutate)
+    })
+    .await;
+
+    match result {
+        Ok(Ok(profile)) => (
+            StatusCode::OK,
+            Json(FeedbackResponse {
+                user_id,
+                topic_mults_q100: profile.topic_mults_q100,
+                source_nudges_q100: profile.source_nudges_q100,
+                zoom_masks: profile.zoom_masks,
+                global_gradient: 0,
+            }),
+        )
+            .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                status: "error",
+                error: err.to_string(),
+                retained_edition_id: None,
+            }),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                status: "error",
+                error: format!("profile feedback task failed: {join_err}"),
+                retained_edition_id: None,
+            }),
+        )
+            .into_response(),
+    }
 }
 
 async fn admin_reload(State(state): State<AppState>) -> Response {
@@ -370,6 +540,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/feed", get(get_feed))
+        .route("/v1/profile/feedback", post(post_profile_feedback))
         .route("/v1/admin/reload", post(admin_reload))
         .with_state(state)
 }
@@ -646,5 +817,213 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = json_body(response).await;
         assert_eq!(body["status"], "error");
+    }
+
+    fn temp_profile_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "openscroll-serve-profile-{tag}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    fn post_json_request(uri: &str, body: serde_json::Value) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("json request")
+    }
+
+    async fn feed_body(router: &Router, uri: &str) -> serde_json::Value {
+        let response = router
+            .clone()
+            .oneshot(get_request(uri))
+            .await
+            .expect("feed response");
+        assert_eq!(response.status(), StatusCode::OK);
+        json_body(response).await
+    }
+
+    #[tokio::test]
+    async fn feedback_mutates_only_that_users_private_profile_and_feed() {
+        use crate::profile_store::{LmdbProfileConfig, LmdbProfileStore, UserProfileStore};
+
+        let dir = temp_profile_dir("feedback-isolation");
+        let store = Arc::new(
+            LmdbProfileStore::open(
+                &dir,
+                LmdbProfileConfig {
+                    map_size_bytes: 4 * 1024 * 1024,
+                    max_readers: 64,
+                },
+            )
+            .expect("open lmdb store"),
+        );
+        let snapshot = build_demo_edition();
+        let loaded = LoadedEdition::from_snapshot(&snapshot).expect("demo snapshot valid");
+        let state = AppState::with_profile_store(loaded, None, Arc::clone(&store) as Arc<dyn UserProfileStore>);
+        let router = build_router(state);
+
+        let user_b_before = feed_body(&router, "/v1/feed?user_id=2&block=IN").await;
+        let user_a_before = feed_body(&router, "/v1/feed?user_id=1&block=IN").await;
+        assert_eq!(
+            card_by_id(&user_a_before["blocks"][0], 2001).expect("rbi card")["why_ranked"]
+                ["topic_mult"],
+            1.0
+        );
+
+        let response = router
+            .clone()
+            .oneshot(post_json_request(
+                "/v1/profile/feedback",
+                serde_json::json!({
+                    "user_id": 1,
+                    "topic_idx": 1,
+                    "topic_delta_q100": 50,
+                    "essential": true,
+                    "source_slot": 3,
+                    "source_delta_q100": 125,
+                    "zoom_masks": [11, 22, 33, 44, 55]
+                }),
+            ))
+            .await
+            .expect("feedback response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["user_id"], 1);
+        assert_eq!(body["topic_mults_q100"][1], 150);
+        assert_eq!(body["source_nudges_q100"][3], 80);
+        assert_eq!(body["zoom_masks"], serde_json::json!([11, 22, 33, 44, 55]));
+        assert_eq!(body["global_gradient"], 0);
+
+        let user_a_after = feed_body(&router, "/v1/feed?user_id=1&block=IN").await;
+        assert_eq!(
+            card_by_id(&user_a_after["blocks"][0], 2001).expect("rbi card")["why_ranked"]
+                ["topic_mult"],
+            1.5
+        );
+        // User B's feed is bit-for-bit unchanged: ∇_global = 0.
+        let user_b_after = feed_body(&router, "/v1/feed?user_id=2&block=IN").await;
+        assert_eq!(user_b_after["blocks"], user_b_before["blocks"]);
+        assert_eq!(
+            card_by_id(&user_b_after["blocks"][0], 2001).expect("rbi card")["why_ranked"]
+                ["topic_mult"],
+            1.0
+        );
+        assert_eq!(store.get(2).expect("user b lookup"), None);
+        let stored_a = store.get(1).expect("user a lookup").expect("user a saved");
+        assert_eq!(stored_a.topic_mults_q100[1], 150);
+        assert_eq!(stored_a.zoom_masks, [11, 22, 33, 44, 55]);
+
+        // Essential topic clamped at [30, 180]; non-essential clamped at [0, 180].
+        let response = router
+            .clone()
+            .oneshot(post_json_request(
+                "/v1/profile/feedback",
+                serde_json::json!({
+                    "user_id": 1,
+                    "topic_idx": 1,
+                    "topic_delta_q100": -500,
+                    "essential": true
+                }),
+            ))
+            .await
+            .expect("essential clamp");
+        let body = json_body(response).await;
+        assert_eq!(body["topic_mults_q100"][1], 30);
+        assert_eq!(body["source_nudges_q100"][3], 80);
+
+        let response = router
+            .clone()
+            .oneshot(post_json_request(
+                "/v1/profile/feedback",
+                serde_json::json!({
+                    "user_id": 1,
+                    "topic_idx": 4,
+                    "topic_delta_q100": -500,
+                    "essential": false,
+                    "source_slot": 11,
+                    "source_delta_q100": -500
+                }),
+            ))
+            .await
+            .expect("non-essential clamp");
+        let body = json_body(response).await;
+        assert_eq!(body["topic_mults_q100"][4], 0);
+        assert_eq!(body["source_nudges_q100"][11], -80);
+
+        let user_a_bottom = feed_body(&router, "/v1/feed?user_id=1&block=IN").await;
+        assert_eq!(
+            card_by_id(&user_a_bottom["blocks"][0], 2001).expect("rbi card")["why_ranked"]
+                ["topic_mult"],
+            0.3
+        );
+        let user_b_final = feed_body(&router, "/v1/feed?user_id=2&block=IN").await;
+        assert_eq!(user_b_final["blocks"], user_b_before["blocks"]);
+
+        drop(router);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn feedback_rejects_out_of_range_topic_and_source_slots() {
+        let router = build_router(demo_state(None));
+
+        let response = router
+            .clone()
+            .oneshot(post_json_request(
+                "/v1/profile/feedback",
+                serde_json::json!({
+                    "user_id": 9,
+                    "topic_idx": MAX_TOPICS,
+                    "topic_delta_q100": 10,
+                    "essential": true
+                }),
+            ))
+            .await
+            .expect("bad topic");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = json_body(response).await;
+        assert_eq!(body["status"], "error");
+
+        let response = router
+            .clone()
+            .oneshot(post_json_request(
+                "/v1/profile/feedback",
+                serde_json::json!({
+                    "user_id": 9,
+                    "source_slot": MAX_SOURCE_NUDGES,
+                    "source_delta_q100": 10
+                }),
+            ))
+            .await
+            .expect("bad source");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = router
+            .oneshot(post_json_request(
+                "/v1/profile/feedback",
+                serde_json::json!({
+                    "user_id": 9,
+                    "topic_idx": MAX_TOPICS - 1,
+                    "topic_delta_q100": 10,
+                    "essential": true,
+                    "source_slot": MAX_SOURCE_NUDGES - 1,
+                    "source_delta_q100": 10
+                }),
+            ))
+            .await
+            .expect("boundary valid");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["topic_mults_q100"][MAX_TOPICS - 1], 110);
+        assert_eq!(body["source_nudges_q100"][MAX_SOURCE_NUDGES - 1], 10);
+        assert_eq!(body["global_gradient"], 0);
     }
 }

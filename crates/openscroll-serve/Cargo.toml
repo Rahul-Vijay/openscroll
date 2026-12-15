@@ -9,6 +9,7 @@ mimalloc.workspace = true
 openscroll-core = { path = "../openscroll-core" }
 rkyv.workspace = true
 arc-swap.workspace = true
+heed.workspace = true
 axum.workspace = true
 tokio.workspace = true
 serde.workspace = true
