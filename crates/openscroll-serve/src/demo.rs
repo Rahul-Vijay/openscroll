@@ -1,6 +1,7 @@
 //! Realistic starter `EditionSnapshot` exercising every Stage 02–05 invariant:
 //! emergency pin, multi-outlet framing divergence, controversy cap, rumor cap.
 
+use openscroll_core::ranking::NO_SOURCE_SLOT;
 use openscroll_core::scoring::VerificationTier;
 use openscroll_core::snapshot::{
     CardSnapshot, CardSourceSnapshot, EditionSnapshot, FramingPerspectiveSnapshot,
@@ -104,6 +105,7 @@ fn build_block(
         topic_id: Vec::with_capacity(n),
         controversy_id: Vec::with_capacity(n),
         emergency_flag: Vec::with_capacity(n),
+        primary_source_slot: vec![NO_SOURCE_SLOT; n],
         sim_u8: vec![0u8; n * n],
     };
     let mut cards = Vec::with_capacity(n);

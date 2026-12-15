@@ -6,6 +6,8 @@ pub const MAX_BLOCK_STORIES: usize = 128;
 pub const MAX_TOPICS: usize = 64;
 pub const MAX_SOURCE_NUDGES: usize = 12;
 pub const USER_PROFILE_BIN_BYTES: usize = 128;
+pub const NO_SOURCE_SLOT: u8 = u8::MAX;
+pub const MAX_GENERAL_BEAT_SHARE: f32 = 0.35;
 
 /// Fixed 128-byte user profile designed for zero-copy LMDB/redb mmap storage.
 /// `10,000,000 users × 128 bytes = 1.28 GB`.
@@ -147,6 +149,7 @@ pub struct BlockHotPlane {
     pub topic_id: [u8; MAX_BLOCK_STORIES],
     pub controversy_id: [u16; MAX_BLOCK_STORIES],
     pub emergency_flag: [u8; MAX_BLOCK_STORIES],
+    pub primary_source_slot: [u8; MAX_BLOCK_STORIES],
     /// Quantized pairwise cosine similarity `0..255` (`val / 255.0`).
     pub sim_u8: Box<[u8; MAX_BLOCK_STORIES * MAX_BLOCK_STORIES]>,
 }
@@ -162,6 +165,7 @@ impl Default for BlockHotPlane {
             topic_id: [0; MAX_BLOCK_STORIES],
             controversy_id: [0; MAX_BLOCK_STORIES],
             emergency_flag: [0; MAX_BLOCK_STORIES],
+            primary_source_slot: [NO_SOURCE_SLOT; MAX_BLOCK_STORIES],
             sim_u8: Box::new([0u8; MAX_BLOCK_STORIES * MAX_BLOCK_STORIES]),
         }
     }
@@ -200,7 +204,17 @@ pub fn rank_and_diversify(
         let t = (plane.topic_id[i] as usize).min(MAX_TOPICS - 1);
         let mult = f32::from(user.topic_mults_q100[t]) / 100.0;
         let fit = (base_role_fit[t] * mult).clamp(0.0, 10.0);
-        let score = 0.45 * plane.s_obj[i] + 0.35 * fit + 0.20 * (10.0 * plane.freshness[i]);
+        let source_slot = plane.primary_source_slot[i];
+        let source_nudge = if (source_slot as usize) < MAX_SOURCE_NUDGES {
+            (f32::from(user.source_nudges_q100[source_slot as usize]) / 100.0).clamp(-0.80, 0.80)
+        } else {
+            0.0
+        };
+        let score = (0.45 * plane.s_obj[i]
+            + 0.35 * fit
+            + 0.20 * (10.0 * plane.freshness[i])
+            + source_nudge)
+            .clamp(0.0, 10.0);
         scores[i] = score;
 
         if plane.emergency_flag[i] != 0
@@ -217,40 +231,63 @@ pub fn rank_and_diversify(
         }
     }
 
-    // Pass 2: greedy MMR with controversy ceiling (max 1 slot per non-zero controversy_id).
+    // Pass 2: greedy MMR with controversy ceiling (max 1 slot per non-zero controversy_id)
+    // and a general-beat share ceiling (≤35%) with graceful backfill.
     let lam = mmr_lambda.clamp(0.0, 1.0);
-    while out.len() < max_slots {
-        let mut best_idx = None;
-        let mut best_mmr = f32::NEG_INFINITY;
+    let mut topic_counts = [0usize; MAX_TOPICS];
+    let topic_cap = if max_slots >= 4 {
+        ((max_slots as f32) * MAX_GENERAL_BEAT_SHARE)
+            .floor()
+            .max(1.0) as usize
+    } else {
+        max_slots
+    };
+    'fill: while out.len() < max_slots {
+        let mut selected = None;
+        for enforce_topic_cap in [true, false] {
+            let mut best_idx = None;
+            let mut best_mmr = f32::NEG_INFINITY;
 
-        for i in 0..n {
-            if used[i] || plane.s_obj[i] < 3.0 {
-                continue;
-            }
-            let cid = plane.controversy_id[i];
-            if cid != 0 && out.iter().any(|s| plane.controversy_id[s.index] == cid) {
-                continue;
-            }
+            for i in 0..n {
+                if used[i] || plane.s_obj[i] < 3.0 {
+                    continue;
+                }
+                let t = (plane.topic_id[i] as usize).min(MAX_TOPICS - 1);
+                if enforce_topic_cap && topic_counts[t] >= topic_cap {
+                    continue;
+                }
+                let cid = plane.controversy_id[i];
+                if cid != 0 && out.iter().any(|s| plane.controversy_id[s.index] == cid) {
+                    continue;
+                }
 
-            let mut max_sim = 0.0f32;
-            let row = i * MAX_BLOCK_STORIES;
-            for sel in out.iter() {
-                let s = f32::from(plane.sim_u8[row + sel.index]) / 255.0;
-                if s > max_sim {
-                    max_sim = s;
+                let mut max_sim = 0.0f32;
+                let row = i * MAX_BLOCK_STORIES;
+                for sel in out.iter() {
+                    let s = f32::from(plane.sim_u8[row + sel.index]) / 255.0;
+                    if s > max_sim {
+                        max_sim = s;
+                    }
+                }
+
+                let mmr = lam * (scores[i] * 0.1) - (1.0 - lam) * max_sim;
+                if mmr > best_mmr {
+                    best_mmr = mmr;
+                    best_idx = Some(i);
                 }
             }
 
-            let mmr = lam * (scores[i] * 0.1) - (1.0 - lam) * max_sim;
-            if mmr > best_mmr {
-                best_mmr = mmr;
-                best_idx = Some(i);
+            if let Some(idx) = best_idx {
+                selected = Some(idx);
+                break;
             }
         }
 
-        match best_idx {
+        match selected {
             Some(idx) => {
                 used[idx] = true;
+                let t = (plane.topic_id[idx] as usize).min(MAX_TOPICS - 1);
+                topic_counts[t] += 1;
                 out.push(RankedSlot {
                     index: idx,
                     story_id: plane.story_ids[idx],
@@ -258,7 +295,7 @@ pub fn rank_and_diversify(
                     pinned_emergency: false,
                 });
             }
-            None => break,
+            None => break 'fill,
         }
     }
 }
@@ -388,5 +425,129 @@ mod tests {
         profile.apply_source_nudge(MAX_SOURCE_NUDGES, 50);
         profile.apply_source_nudge(usize::MAX, -50);
         assert_eq!(profile, snapshot);
+    }
+
+    #[test]
+    fn private_source_nudge_adjusts_ranking_within_pm_080_without_affecting_other_users() {
+        let mut plane = BlockHotPlane {
+            len: 3,
+            ..BlockHotPlane::default()
+        };
+        // 0: source slot 0, slightly lower base score than story 201.
+        plane.story_ids[0] = 200;
+        plane.s_obj[0] = 8.0;
+        plane.freshness[0] = 0.80;
+        plane.topic_id[0] = 1;
+        plane.primary_source_slot[0] = 0;
+        // 1: neutral NO_SOURCE_SLOT story with slightly higher base score.
+        plane.story_ids[1] = 201;
+        plane.s_obj[1] = 8.2;
+        plane.freshness[1] = 0.80;
+        plane.topic_id[1] = 2;
+        plane.primary_source_slot[1] = NO_SOURCE_SLOT;
+        // 2: out-of-range source slot, treated as neutral.
+        plane.story_ids[2] = 202;
+        plane.s_obj[2] = 7.0;
+        plane.freshness[2] = 0.70;
+        plane.topic_id[2] = 3;
+        plane.primary_source_slot[2] = MAX_SOURCE_NUDGES as u8;
+
+        let role_fit = [7.0f32; MAX_TOPICS];
+        let base_0 = 0.45 * 8.0 + 0.35 * 7.0 + 0.20 * 8.0;
+        let base_1 = 0.45 * 8.2 + 0.35 * 7.0 + 0.20 * 8.0;
+        let base_2 = 0.45 * 7.0 + 0.35 * 7.0 + 0.20 * 7.0;
+
+        // User A: +0.80 boost on source slot 0 lifts story 200 above 201.
+        let mut user_a = UserProfileBin::default();
+        user_a.apply_source_nudge(0, 80);
+        let mut out_a = Vec::with_capacity(3);
+        rank_and_diversify(&plane, &user_a, 0b1, &role_fit, 0.72, 3, &mut out_a);
+        assert_eq!(out_a.len(), 3);
+        assert_eq!(out_a[0].story_id, 200);
+        assert!((out_a[0].score - (base_0 + 0.80)).abs() < 1e-5);
+        assert_eq!(out_a[1].story_id, 201);
+        assert!((out_a[1].score - base_1).abs() < 1e-5); // NO_SOURCE_SLOT neutral
+        assert_eq!(out_a[2].story_id, 202);
+        assert!((out_a[2].score - base_2).abs() < 1e-5); // out-of-range slot neutral
+
+        // Raw i8::MAX in the packed profile still clamps to +0.80 inside ranking.
+        let mut user_raw = UserProfileBin::default();
+        user_raw.source_nudges_q100[0] = i8::MAX;
+        let mut out_raw = Vec::with_capacity(3);
+        rank_and_diversify(&plane, &user_raw, 0b1, &role_fit, 0.72, 3, &mut out_raw);
+        assert_eq!(out_raw[0].story_id, 200);
+        assert!((out_raw[0].score - (base_0 + 0.80)).abs() < 1e-5);
+
+        // User B: -0.80 penalty on source slot 0 drops story 200 score by 0.80.
+        let mut user_b = UserProfileBin::default();
+        user_b.apply_source_nudge(0, -80);
+        let mut out_b = Vec::with_capacity(3);
+        rank_and_diversify(&plane, &user_b, 0b1, &role_fit, 0.72, 3, &mut out_b);
+        assert_eq!(out_b[0].story_id, 201);
+        let slot_200 = out_b
+            .iter()
+            .find(|s| s.story_id == 200)
+            .expect("story 200 present");
+        assert!((slot_200.score - (base_0 - 0.80)).abs() < 1e-5);
+
+        // ∇_global = 0: another user (default profile) sees no influence from A or B.
+        let user_c = UserProfileBin::default();
+        let mut out_c = Vec::with_capacity(3);
+        rank_and_diversify(&plane, &user_c, 0b1, &role_fit, 0.72, 3, &mut out_c);
+        assert_eq!(out_c[0].story_id, 201);
+        let c_200 = out_c.iter().find(|s| s.story_id == 200).expect("200");
+        let c_201 = out_c.iter().find(|s| s.story_id == 201).expect("201");
+        assert!((c_200.score - base_0).abs() < 1e-5);
+        assert!((c_201.score - base_1).abs() < 1e-5);
+        assert_eq!(user_c.source_nudges_q100, [0; MAX_SOURCE_NUDGES]);
+    }
+
+    #[test]
+    fn general_beat_ceiling_caps_dominant_topic_at_35_percent_and_backfills_when_exhausted() {
+        let role_fit = [7.0f32; MAX_TOPICS];
+        let user = UserProfileBin::default();
+
+        // Mixed block: 6 stories in dominant topic 0 (higher scores) + 7 other topics.
+        let mut mixed = BlockHotPlane {
+            len: 13,
+            ..BlockHotPlane::default()
+        };
+        for i in 0..6 {
+            mixed.story_ids[i] = 300 + i as u64;
+            mixed.s_obj[i] = 9.0 - i as f32 * 0.05;
+            mixed.freshness[i] = 0.90;
+            mixed.topic_id[i] = 0;
+        }
+        for i in 0..7 {
+            let idx = 6 + i;
+            mixed.story_ids[idx] = 400 + i as u64;
+            mixed.s_obj[idx] = 7.0;
+            mixed.freshness[idx] = 0.80;
+            mixed.topic_id[idx] = (i + 1) as u8;
+        }
+        let mut out = Vec::with_capacity(10);
+        rank_and_diversify(&mixed, &user, 0b1, &role_fit, 0.72, 10, &mut out);
+        assert_eq!(out.len(), 10);
+        let dominant = out
+            .iter()
+            .filter(|s| mixed.topic_id[s.index] == 0)
+            .count();
+        assert_eq!(dominant, 3); // floor(10 * 0.35) = 3
+
+        // Single-topic block: 10 stories all in topic 0 gracefully backfill to max_slots.
+        let mut single = BlockHotPlane {
+            len: 10,
+            ..BlockHotPlane::default()
+        };
+        for i in 0..10 {
+            single.story_ids[i] = 500 + i as u64;
+            single.s_obj[i] = 8.5 - i as f32 * 0.05;
+            single.freshness[i] = 0.85;
+            single.topic_id[i] = 0;
+        }
+        let mut backfilled = Vec::with_capacity(10);
+        rank_and_diversify(&single, &user, 0b1, &role_fit, 0.72, 10, &mut backfilled);
+        assert_eq!(backfilled.len(), 10);
+        assert!(backfilled.iter().all(|s| single.topic_id[s.index] == 0));
     }
 }

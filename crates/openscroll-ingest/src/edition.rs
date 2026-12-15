@@ -13,7 +13,7 @@ use openscroll_core::contracts::{EventCluster, FramingPerspective, ScoreFlag, St
 use openscroll_core::geo::GeoNormalizer;
 use openscroll_core::lint::Neutralizer;
 use openscroll_core::masker::EntityMasker;
-use openscroll_core::ranking::MAX_BLOCK_STORIES;
+use openscroll_core::ranking::{MAX_BLOCK_STORIES, NO_SOURCE_SLOT};
 use openscroll_core::registry::{OwnershipGraph, SourceRegistry};
 use openscroll_core::scoring::{ActionClass, ScoringParams};
 use openscroll_core::snapshot::{
@@ -336,6 +336,7 @@ fn build_block_snapshot(
             topic_id,
             controversy_id,
             emergency_flag,
+            primary_source_slot: vec![NO_SOURCE_SLOT; count],
             sim_u8,
         },
         cards,

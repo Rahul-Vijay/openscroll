@@ -9,10 +9,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rkyv::util::AlignedVec;
 use serde::{Deserialize, Serialize};
 
-use crate::ranking::{MAX_BLOCK_STORIES, MAX_TOPICS, UserProfileBin};
+use crate::ranking::{
+    MAX_BLOCK_STORIES, MAX_GENERAL_BEAT_SHARE, MAX_SOURCE_NUDGES, MAX_TOPICS, UserProfileBin,
+};
 use crate::scoring::VerificationTier;
 
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 
 const TIER_VERIFIED: u8 = 0;
 const TIER_DEVELOPING: u8 = 1;
@@ -99,6 +101,7 @@ pub struct HotPlaneSnapshot {
     pub topic_id: Vec<u8>,
     pub controversy_id: Vec<u16>,
     pub emergency_flag: Vec<u8>,
+    pub primary_source_slot: Vec<u8>,
     /// Flat `n * n` row-major pairwise cosine similarity `0..255` (`val / 255.0`).
     pub sim_u8: Vec<u8>,
 }
@@ -259,13 +262,14 @@ fn validate_archived_edition(archived: &ArchivedEditionSnapshot) -> Result<(), S
             )));
         }
         let hp = &block.hot_plane;
-        let arrays: [(&str, usize); 6] = [
+        let arrays: [(&str, usize); 7] = [
             ("story_ids", hp.story_ids.len()),
             ("s_obj", hp.s_obj.len()),
             ("freshness", hp.freshness.len()),
             ("geo_mask", hp.geo_mask.len()),
             ("topic_id", hp.topic_id.len()),
             ("controversy_id", hp.controversy_id.len()),
+            ("primary_source_slot", hp.primary_source_slot.len()),
         ];
         for (name, len) in arrays {
             if len != n {
@@ -330,6 +334,7 @@ pub struct RankedArchivedSlot {
     pub topic_id: u8,
     pub topic_mult: f32,
     pub base_role_fit: f32,
+    pub source_nudge: f32,
     pub mmr_max_similarity: f32,
 }
 
@@ -357,6 +362,7 @@ pub fn rank_archived_block(
         || hp.topic_id.len() < n
         || hp.controversy_id.len() < n
         || hp.emergency_flag.len() < n
+        || hp.primary_source_slot.len() < n
         || hp.sim_u8.len() < n * n
     {
         return;
@@ -367,6 +373,7 @@ pub fn rank_archived_block(
     let mut s_fit_arr = [0.0f32; MAX_BLOCK_STORIES];
     let mut topic_mult_arr = [0.0f32; MAX_BLOCK_STORIES];
     let mut base_fit_arr = [0.0f32; MAX_BLOCK_STORIES];
+    let mut source_nudge_arr = [0.0f32; MAX_BLOCK_STORIES];
 
     // Pass 1: score candidates & pin verified local safety emergencies first.
     for i in 0..n {
@@ -377,11 +384,19 @@ pub fn rank_archived_block(
         let fit = (base_fit * mult).clamp(0.0, 10.0);
         let s_obj: f32 = hp.s_obj[i].into();
         let freshness: f32 = hp.freshness[i].into();
-        let score = 0.45 * s_obj + 0.35 * fit + 0.20 * (10.0 * freshness);
+        let source_slot = hp.primary_source_slot[i];
+        let source_nudge = if (source_slot as usize) < MAX_SOURCE_NUDGES {
+            (f32::from(user.source_nudges_q100[source_slot as usize]) / 100.0).clamp(-0.80, 0.80)
+        } else {
+            0.0
+        };
+        let score = (0.45 * s_obj + 0.35 * fit + 0.20 * (10.0 * freshness) + source_nudge)
+            .clamp(0.0, 10.0);
         scores[i] = score;
         s_fit_arr[i] = fit;
         topic_mult_arr[i] = mult;
         base_fit_arr[i] = base_fit;
+        source_nudge_arr[i] = source_nudge;
 
         let geo_mask: u64 = hp.geo_mask[i].into();
         if hp.emergency_flag[i] != 0
@@ -399,53 +414,77 @@ pub fn rank_archived_block(
                 topic_id: raw_topic,
                 topic_mult: mult,
                 base_role_fit: base_fit,
+                source_nudge,
                 mmr_max_similarity: 0.0,
             });
         }
     }
 
-    // Pass 2: greedy MMR with controversy ceiling (max 1 slot per non-zero controversy_id).
+    // Pass 2: greedy MMR with controversy ceiling (max 1 slot per non-zero controversy_id)
+    // and a general-beat share ceiling (≤35%) with graceful backfill.
     let lam = mmr_lambda.clamp(0.0, 1.0);
-    while out.len() < max_slots {
-        let mut best_idx = None;
-        let mut best_mmr = f32::NEG_INFINITY;
-        let mut best_sim = 0.0f32;
+    let mut topic_counts = [0usize; MAX_TOPICS];
+    let topic_cap = if max_slots >= 4 {
+        ((max_slots as f32) * MAX_GENERAL_BEAT_SHARE)
+            .floor()
+            .max(1.0) as usize
+    } else {
+        max_slots
+    };
+    'fill: while out.len() < max_slots {
+        let mut selected: Option<(usize, f32)> = None;
+        for enforce_topic_cap in [true, false] {
+            let mut best_idx = None;
+            let mut best_mmr = f32::NEG_INFINITY;
+            let mut best_sim = 0.0f32;
 
-        for i in 0..n {
-            let s_obj: f32 = hp.s_obj[i].into();
-            if used[i] || s_obj < 3.0 {
-                continue;
-            }
-            let cid: u16 = hp.controversy_id[i].into();
-            if cid != 0
-                && out.iter().any(|s| {
-                    let other_cid: u16 = hp.controversy_id[s.index].into();
-                    other_cid == cid
-                })
-            {
-                continue;
-            }
+            for i in 0..n {
+                let s_obj: f32 = hp.s_obj[i].into();
+                if used[i] || s_obj < 3.0 {
+                    continue;
+                }
+                let t = (hp.topic_id[i] as usize).min(MAX_TOPICS - 1);
+                if enforce_topic_cap && topic_counts[t] >= topic_cap {
+                    continue;
+                }
+                let cid: u16 = hp.controversy_id[i].into();
+                if cid != 0
+                    && out.iter().any(|s| {
+                        let other_cid: u16 = hp.controversy_id[s.index].into();
+                        other_cid == cid
+                    })
+                {
+                    continue;
+                }
 
-            let mut max_sim = 0.0f32;
-            let row = i * n;
-            for sel in out.iter() {
-                let s = f32::from(hp.sim_u8[row + sel.index]) / 255.0;
-                if s > max_sim {
-                    max_sim = s;
+                let mut max_sim = 0.0f32;
+                let row = i * n;
+                for sel in out.iter() {
+                    let s = f32::from(hp.sim_u8[row + sel.index]) / 255.0;
+                    if s > max_sim {
+                        max_sim = s;
+                    }
+                }
+
+                let mmr = lam * (scores[i] * 0.1) - (1.0 - lam) * max_sim;
+                if mmr > best_mmr {
+                    best_mmr = mmr;
+                    best_idx = Some(i);
+                    best_sim = max_sim;
                 }
             }
 
-            let mmr = lam * (scores[i] * 0.1) - (1.0 - lam) * max_sim;
-            if mmr > best_mmr {
-                best_mmr = mmr;
-                best_idx = Some(i);
-                best_sim = max_sim;
+            if let Some(idx) = best_idx {
+                selected = Some((idx, best_sim));
+                break;
             }
         }
 
-        match best_idx {
-            Some(idx) => {
+        match selected {
+            Some((idx, best_sim)) => {
                 used[idx] = true;
+                let t = (hp.topic_id[idx] as usize).min(MAX_TOPICS - 1);
+                topic_counts[t] += 1;
                 let story_id: u64 = hp.story_ids[idx].into();
                 out.push(RankedArchivedSlot {
                     index: idx,
@@ -456,10 +495,11 @@ pub fn rank_archived_block(
                     topic_id: hp.topic_id[idx],
                     topic_mult: topic_mult_arr[idx],
                     base_role_fit: base_fit_arr[idx],
+                    source_nudge: source_nudge_arr[idx],
                     mmr_max_similarity: best_sim,
                 });
             }
-            None => break,
+            None => break 'fill,
         }
     }
 }
@@ -484,6 +524,7 @@ pub struct WhyRankedTrace {
     pub parent_group_count: u16,
     pub wire_collapsed_count: u16,
     pub pinned_emergency: bool,
+    pub source_nudge: f32,
     pub rumor_capped: bool,
     pub under_reported_boosted: bool,
     pub mmr_max_similarity: f32,
@@ -528,6 +569,9 @@ pub fn build_why_ranked_trace(
         parent_group_count,
         wire_collapsed_count
     );
+    if slot.source_nudge.abs() > 1e-4 {
+        let _ = write!(explanation, " Source nudge {:+.2}.", slot.source_nudge);
+    }
     if card.rumor_capped {
         let _ = write!(
             explanation,
@@ -566,6 +610,7 @@ pub fn build_why_ranked_trace(
         parent_group_count,
         wire_collapsed_count,
         pinned_emergency: slot.pinned_emergency,
+        source_nudge: slot.source_nudge,
         rumor_capped: card.rumor_capped,
         under_reported_boosted: card.under_reported_boosted,
         mmr_max_similarity: slot.mmr_max_similarity,
@@ -576,7 +621,7 @@ pub fn build_why_ranked_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ranking::{BlockHotPlane, RankedSlot, rank_and_diversify};
+    use crate::ranking::{BlockHotPlane, NO_SOURCE_SLOT, RankedSlot, rank_and_diversify};
     use std::path::PathBuf;
 
     fn temp_path(tag: &str) -> PathBuf {
@@ -642,6 +687,7 @@ mod tests {
             topic_id: meta.iter().map(|m| m.1).collect(),
             controversy_id: meta.iter().map(|m| m.2).collect(),
             emergency_flag: meta.iter().map(|m| m.3).collect(),
+            primary_source_slot: vec![NO_SOURCE_SLOT; n],
             sim_u8: vec![0; n * n],
         };
         for i in 0..n {
@@ -738,6 +784,13 @@ mod tests {
             Err(SnapshotError::InvalidFormat(_))
         ));
 
+        let mut bad_source_slot = snapshot.clone();
+        bad_source_slot.blocks[0].hot_plane.primary_source_slot.pop();
+        assert!(matches!(
+            LoadedEdition::from_snapshot(&bad_source_slot),
+            Err(SnapshotError::InvalidFormat(_))
+        ));
+
         let mut bad_score_drift = snapshot.clone();
         bad_score_drift.blocks[0].hot_plane.s_obj[0] = 9.9;
         assert!(matches!(
@@ -762,13 +815,23 @@ mod tests {
             sample_card(103, 0, 7.9, 0.80),
             sample_card(104, 0, 9.1, 0.86),
             sample_card(105, 0, 2.5, 0.95), // below 3.0 cutoff
+            sample_card(106, 0, 8.8, 0.89), // duplicate topic 0 with 100
+            sample_card(107, 0, 8.4, 0.87), // unique topic 7
         ];
-        let snapshot = sample_edition_from_cards(cards);
+        let mut snapshot = sample_edition_from_cards(cards);
+        {
+            let hp = &mut snapshot.blocks[0].hot_plane;
+            hp.topic_id[6] = 0; // story 106 shares topic 0 with higher-scoring 100
+            hp.primary_source_slot[2] = 2; // story 102 -> slot 2 (-0.20)
+            hp.primary_source_slot[7] = 4; // story 107 -> slot 4 (+0.80)
+        }
         let loaded = LoadedEdition::from_snapshot(&snapshot).expect("load");
         let block = &loaded.archived().blocks[0];
 
         let mut user = UserProfileBin::default();
         user.apply_private_feedback(1, -25, true);
+        user.apply_source_nudge(2, -20);
+        user.apply_source_nudge(4, 80);
         let role_fit = [7.5f32; MAX_TOPICS];
 
         let mut archived_out = Vec::with_capacity(8);
@@ -796,6 +859,7 @@ mod tests {
             plane.topic_id[i] = hp.topic_id[i];
             plane.controversy_id[i] = hp.controversy_id[i].into();
             plane.emergency_flag[i] = hp.emergency_flag[i];
+            plane.primary_source_slot[i] = hp.primary_source_slot[i];
             for j in 0..n {
                 plane.sim_u8[i * MAX_BLOCK_STORIES + j] = hp.sim_u8[i * n + j];
             }
@@ -821,6 +885,24 @@ mod tests {
         assert!(archived_out[0].pinned_emergency);
         assert!(archived_out.iter().all(|s| s.story_id != 101));
         assert!(archived_out.iter().all(|s| s.story_id != 105));
+        // 35% general-beat ceiling (max_slots=5 -> cap=1): story 106 shares topic 0
+        // with higher-scoring 100 and is skipped, while 100, 102, 107 are selected.
+        let slot_100 = archived_out
+            .iter()
+            .find(|s| s.story_id == 100)
+            .expect("story 100 selected");
+        let slot_102 = archived_out
+            .iter()
+            .find(|s| s.story_id == 102)
+            .expect("story 102 selected");
+        let slot_107 = archived_out
+            .iter()
+            .find(|s| s.story_id == 107)
+            .expect("story 107 selected");
+        assert!(archived_out.iter().all(|s| s.story_id != 106));
+        assert!((slot_102.source_nudge + 0.20).abs() < 1e-6);
+        assert!((slot_107.source_nudge - 0.80).abs() < 1e-6);
+        assert!((slot_100.source_nudge).abs() < 1e-6);
 
         let card = &block.cards[archived_out[0].index];
         let trace = build_why_ranked_trace(1, &archived_out[0], card);
@@ -830,5 +912,21 @@ mod tests {
         assert!((trace.fit_contribution - 0.35 * trace.s_fit).abs() < 1e-6);
         assert!((trace.freshness_contribution - 2.0 * trace.freshness).abs() < 1e-6);
         assert!(trace.explanation.contains("Emergency pin"));
+
+        let trace_102 = build_why_ranked_trace(
+            archived_out.iter().position(|s| s.story_id == 102).unwrap() + 1,
+            slot_102,
+            &block.cards[slot_102.index],
+        );
+        assert!((trace_102.source_nudge + 0.20).abs() < 1e-6);
+        assert!(trace_102.explanation.contains("Source nudge -0.20"));
+
+        let trace_107 = build_why_ranked_trace(
+            archived_out.iter().position(|s| s.story_id == 107).unwrap() + 1,
+            slot_107,
+            &block.cards[slot_107.index],
+        );
+        assert!((trace_107.source_nudge - 0.80).abs() < 1e-6);
+        assert!(trace_107.explanation.contains("Source nudge +0.80"));
     }
 }
