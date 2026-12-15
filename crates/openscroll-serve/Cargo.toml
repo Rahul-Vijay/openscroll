@@ -11,6 +11,7 @@ rkyv.workspace = true
 arc-swap.workspace = true
 heed.workspace = true
 axum.workspace = true
+tower-http.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

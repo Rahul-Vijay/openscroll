@@ -1,5 +1,6 @@
 //! Milestone 1 Lane 4: Lock-free `ArcSwap` edition serving + `axum` Glass-Box HTTP API.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,11 +14,13 @@ use openscroll_core::contracts::FRAMING_DIVERGENCE_THRESHOLD;
 use openscroll_core::ranking::{
     MAX_BLOCK_STORIES, MAX_SOURCE_NUDGES, MAX_TOPICS, UserProfileBin,
 };
+use openscroll_core::registry::{OwnershipGraph, ParentGroupInfo, SourceEntry, SourceRegistry};
 use openscroll_core::snapshot::{
     ArchivedCardSnapshot, ArchivedZoomBlockSnapshot, LoadedEdition, SnapshotError, WhyRankedTrace,
     build_why_ranked_trace, rank_archived_block, verification_tier_from_u8,
 };
 use serde::{Deserialize, Serialize};
+use tower_http::compression::CompressionLayer;
 
 use crate::profile_store::{InMemoryProfileStore, UserProfileStore};
 
@@ -25,11 +28,39 @@ pub const DEFAULT_FEED_LIMIT: usize = 15;
 pub const MAX_FEED_LIMIT: usize = 50;
 pub const DEFAULT_MMR_LAMBDA: f32 = 0.72;
 
+const EMBEDDED_SOURCES_YAML: &str = include_str!("../../../registries/sources.yaml");
+const EMBEDDED_OWNERSHIP_JSON: &str = include_str!("../../../registries/ownership_graph.json");
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SourcesResponse {
+    pub version: u32,
+    pub source_count: usize,
+    pub sources: Vec<SourceEntry>,
+    pub parent_groups: BTreeMap<String, ParentGroupInfo>,
+}
+
+fn load_sources_response() -> SourcesResponse {
+    let registry = SourceRegistry::from_yaml_str(EMBEDDED_SOURCES_YAML)
+        .expect("embedded registries/sources.yaml must be valid");
+    let ownership = OwnershipGraph::from_json_str(EMBEDDED_OWNERSHIP_JSON)
+        .expect("embedded registries/ownership_graph.json must be valid");
+    ownership
+        .validate_sources(&registry)
+        .expect("embedded source and ownership registries must agree");
+    SourcesResponse {
+        version: registry.version(),
+        source_count: registry.sources().len(),
+        sources: registry.sources().to_vec(),
+        parent_groups: ownership.parent_groups,
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     edition: Arc<ArcSwap<LoadedEdition>>,
     snapshot_path: Option<PathBuf>,
     profiles: Arc<dyn UserProfileStore>,
+    sources: Arc<SourcesResponse>,
 }
 
 impl AppState {
@@ -50,6 +81,7 @@ impl AppState {
             edition: Arc::new(ArcSwap::from_pointee(edition)),
             snapshot_path,
             profiles,
+            sources: Arc::new(load_sources_response()),
         }
     }
 
@@ -324,6 +356,10 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
     })
 }
 
+async fn get_sources(State(state): State<AppState>) -> Json<SourcesResponse> {
+    Json(state.sources.as_ref().clone())
+}
+
 async fn get_feed(
     State(state): State<AppState>,
     Query(query): Query<FeedQuery>,
@@ -568,8 +604,10 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/feed", get(get_feed))
+        .route("/v1/sources", get(get_sources))
         .route("/v1/profile/feedback", post(post_profile_feedback))
         .route("/v1/admin/reload", post(admin_reload))
+        .layer(CompressionLayer::new())
         .with_state(state)
 }
 
@@ -1209,5 +1247,80 @@ mod tests {
         // Anonymous/default users still yield geo_mask 0.
         let body = feed_body(&router, "/v1/feed?block=IN-KA-BLR").await;
         assert_eq!(body["geo_mask"], 0);
+    }
+
+    #[tokio::test]
+    async fn sources_endpoint_publishes_vetted_outlets_and_ownership_metadata() {
+        let router = build_router(demo_state(None));
+        let response = router
+            .oneshot(get_request("/v1/sources"))
+            .await
+            .expect("sources response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["version"], 1);
+        assert_eq!(body["source_count"], 10);
+        let sources = body["sources"].as_array().expect("sources array");
+        assert_eq!(sources.len(), 10);
+
+        let rbi = sources
+            .iter()
+            .find(|source| source["id"] == "rbi_press")
+            .expect("RBI source present");
+        assert_eq!(rbi["parent_group"], "official_rbi");
+        assert_eq!(rbi["outlet_type"], "official_primary");
+        assert_eq!(rbi["region_id"], "IN");
+        assert_eq!(rbi["lang"], "en");
+        assert!(
+            rbi["rss_url"]
+                .as_str()
+                .expect("rss url")
+                .starts_with("https://")
+        );
+
+        let hindu_blr = sources
+            .iter()
+            .find(|source| source["id"] == "the_hindu_blr")
+            .expect("The Hindu Bengaluru present");
+        assert_eq!(hindu_blr["parent_group"], "grp_hindu");
+        assert_eq!(hindu_blr["outlet_type"], "regional_local");
+        assert_eq!(hindu_blr["region_id"], "IN-KA-BLR");
+
+        let parent_groups = body["parent_groups"].as_object().expect("parent groups object");
+        assert_eq!(parent_groups.len(), 9);
+        assert_eq!(parent_groups["grp_hindu"]["camp_cluster"], "broadsheet_a");
+        assert_eq!(parent_groups["grp_hindu"]["independent_org"], true);
+        assert_eq!(parent_groups["official_rbi"]["camp_cluster"], "institutional");
+    }
+
+    #[tokio::test]
+    async fn feed_compresses_with_zstd_and_gzip_accept_encoding() {
+        use axum::http::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
+
+        for (encoding, expected) in [("zstd", "zstd"), ("gzip", "gzip")] {
+            let router = build_router(demo_state(None));
+            let request = Request::builder()
+                .uri("/v1/feed?geo_mask=1&limit=15")
+                .header(ACCEPT_ENCODING, encoding)
+                .body(Body::empty())
+                .expect("compressed request");
+            let response = router.oneshot(request).await.expect("compressed response");
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(CONTENT_ENCODING)
+                    .and_then(|value| value.to_str().ok()),
+                Some(expected),
+                "expected {expected} content-encoding"
+            );
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("collect compressed body")
+                .to_bytes();
+            assert!(!bytes.is_empty());
+        }
     }
 }

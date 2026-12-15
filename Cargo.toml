@@ -25,6 +25,7 @@ rkyv = { version = "0.8", features = ["bytecheck"] }
 arc-swap = "1"
 heed = "0.23"
 axum = "0.8"
+tower-http = { version = "0.6", features = ["compression-zstd", "compression-gzip"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "signal", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate"] }
 feed-rs = "2"
