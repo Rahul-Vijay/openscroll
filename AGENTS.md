@@ -3,7 +3,7 @@
 This repository hosts **OpenScroll**: an open-source (AGPL-3.0), ad-free, bare-metal Rust news engine for India, Southeast Asia, and the global diaspora.
 
 ## 1. Orchestration & Subagent Workflow
-- **Orchestrator role:** Coordinate architecture, break work into small disjoint slices, review every subagent diff strictly for correctness and bare-metal Rust performance (allocations, complexity, cache locality, clippy), and land clean atomic commits.
+- **Orchestrator role (all sessions):** Act purely as architect, reviewer, and integrator. Break work into small disjoint slices, delegate all implementation, integration wiring, and review fixes to DeepSeek engineers (`delegate_task`), review every diff strictly for correctness and bare-metal Rust performance (allocations, complexity, cache locality, clippy), and land clean atomic commits. Always choose the highest-performance bare-metal architecture without cutting corners for compile times.
 - **Default implementation subagents (`delegate_task`):**
   - `providerInstanceId`: `"opencode"`
   - `driverKind`: `"opencode"`
@@ -53,7 +53,13 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for full 6-stage specs, param
     - `openscroll-ingest::embed` (`TextEmbedder` trait + in-process `tokenizers` & `ort` `load-dynamic` INT8 BGE-M3 ONNX embedder + offline `HashProjectionEmbedder`)
     - `openscroll-ingest::cluster` (`usearch` `I8` / `B1` SIMD HNSW event clustering over `Δt ≤ 36h`, exact `simsimd` verification, sister-outlet collapse, and sliding-window eviction)
     - `openscroll-core::storyline` & `openscroll-ingest::pipeline` (multi-day `StorylineTracker` + material-update detector driving `Δt_material` gravity decay + end-to-end `Stage01Pipeline`)
-- **Next up — Milestone 3 (Synthesis & Durable Storage):**
-  - Stage 02/03 LLM client (`temp = 0`, entity-masked rubric checklist, 2-pass Claim Matrix, framing divergence `D_frame ≥ 0.28`, deterministic numeric/neutral-verb lint gate)
-  - PostgreSQL 17 + `pgvector` (`sqlx`) durable archive + `heed` (LMDB) / `redb` 128-byte `UserProfileBin` store
-  - Embedded `DuckDB` weekly public drift audit ledger
+  - **Milestone 3 (Synthesis & Durable Storage):**
+    - `openscroll-ingest::llm` & `synthesize` (sandboxed `OpenAiCompatClient` pinned to `temperature = 0.0`, entity-masked Stage 02 blind rubric extraction, deduplicated 2-gate breaking buffer, 2-pass Claim Matrix + 50–60w synthesis, headline+summary 100% verbatim numeric fidelity & `Neutralizer` repair gate, `D_frame ≥ 0.28` neutral framing perspectives, and explicit `Evidence Gap`)
+    - `openscroll-core::ranking` & `openscroll-serve::profile_store` (128-byte LE `UserProfileBin` codec, saturating `±0.80` source nudges & fail-safe essential feedback clamping, zero-copy `heed` LMDB store, `POST /v1/profile/feedback` with `∇_global = 0`, and persisted `zoom_masks` emergency-pin fallback)
+    - `openscroll-ingest::archive` & `migrations/001_initial.sql` (PostgreSQL 17 + `pgvector` HNSW `sqlx` durable archive + offline `InMemoryArchive` with bit-preserving 64-bit IDs)
+    - `openscroll-ingest::audit` (embedded bundled `DuckDB` weekly public drift audit ledger with sister-outlet deduplicated HHI, deterministic drift alerts, and native Parquet export)
+    - `openscroll-core::geo::GeoNormalizer::region_bit` & `openscroll-ingest::edition` (end-to-end Stages 01–05 edition compiler with single-bit hyperlocal Zoom-Block isolation, atomic `.rkyv` `EditionSnapshot` handoff, and extended `--smoke-test`)
+- **Next up — Milestone 4 (Rumor Radar — Stage 06):**
+  - Lock-free 2h geo Z-score ring buffers (`Z_geo ≥ 3.5`, `N_org ≥ 50`), HyperLogLog++ unique-reporter cardinality, and bot-burst entropy filter (`P_bot ≥ 0.70` quarantine)
+  - Truth RAG & reverse-hoax vector match (`τ_hoax = 0.88`) against live `StoryCard` index, official circulars (RBI/NPCI/PIB/IMD/EC), and IFCN fact-checkers
+  - Gate 3 Streisand & Harm router (`Harm < 6.0` private 50w reply, `Harm ≥ 6.0` truth-first Local Debunk Card, `Harm ≥ 7.5` ambiguous blind 3/5 cross-group reviewer panel) + `openscroll-serve` Stage 06 API endpoints
