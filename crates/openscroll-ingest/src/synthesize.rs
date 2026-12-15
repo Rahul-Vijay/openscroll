@@ -18,6 +18,7 @@ use openscroll_core::lint::{
     AppliedReplacement, Neutralizer, check_word_budget, verify_numeric_fidelity,
 };
 use openscroll_core::masker::{EntityMasker, MaskSpan};
+use openscroll_core::ranking::MAX_TOPICS;
 use openscroll_core::registry::{
     OwnershipGraph, RegistryError, SourceEntry, SourceRegistry,
 };
@@ -32,13 +33,21 @@ use crate::embed::{EmbedError, TextEmbedder};
 use crate::llm::{LlmClient, LlmError, LlmMessage, LlmRequest};
 
 /// Ideological labels that must never surface in outlet framing perspectives.
+///
+/// Ordered longest-first so longer variants are matched before any shorter prefix.
 const BANNED_IDEOLOGICAL_LABELS: &[&str] = &[
-    "left-wing",
-    "right-wing",
-    "far-left",
-    "far-right",
-    "liberal",
     "conservative",
+    "right-wing",
+    "right wing",
+    "far-right",
+    "far right",
+    "left-wing",
+    "left wing",
+    "rightist",
+    "far-left",
+    "far left",
+    "leftist",
+    "liberal",
 ];
 
 const STAGE02_SYSTEM_PROMPT: &str = "You are a strictly ideology-blind rubric extractor for OpenScroll. Entities have been replaced by dynamic placeholders such as [PARTY_1], [OUTLET_A], [LEADER_1], and [CAMP_1]. Placeholders carry no fixed meaning. Score only concrete civic impact, scale, action class, and corroboration. Never guess hidden identities. Return only a valid JSON object.";
@@ -325,7 +334,7 @@ pub async fn score_event_cluster(
         population_scale: rubric.population_scale,
         action_class: rubric.action_class,
         evidence_score: rubric.evidence_score,
-        parent_group_types: collapsed.outlet_types,
+        parent_group_types: collapsed.outlet_types.clone(),
         camp_correlation_rho: collapsed.camp_correlation_rho,
         region_vetted_count,
         hours_since_material_update,
@@ -334,8 +343,10 @@ pub async fn score_event_cluster(
     };
     let score = score_cluster(&input, context.params);
     let breaking_hold = matches!(
-        evaluate_breaking_gate(
+        evaluate_breaking_gate_with_coverage(
             cluster,
+            &collapsed.parent_groups,
+            &collapsed.outlet_types,
             score.verification_tier,
             context.now_unix,
             context.gate_config,
@@ -358,15 +369,38 @@ pub fn evaluate_breaking_gate(
     now_unix: i64,
     config: &BreakingGateConfig,
 ) -> BreakingGateDecision {
-    if cluster.parent_groups.len() >= 2 {
+    evaluate_breaking_gate_with_coverage(
+        cluster,
+        &cluster.parent_groups,
+        &cluster.outlet_types,
+        verification_tier,
+        now_unix,
+        config,
+    )
+}
+
+/// Evaluates the 2-gate breaking buffer against an explicit deduplicated ownership coverage
+/// (for example, freshly collapsed [`CollapsedCoverage`](openscroll_core::registry::CollapsedCoverage)
+/// parent groups and outlet types).
+fn evaluate_breaking_gate_with_coverage(
+    cluster: &EventCluster,
+    parent_groups: &[String],
+    outlet_types: &[OutletType],
+    verification_tier: VerificationTier,
+    now_unix: i64,
+    config: &BreakingGateConfig,
+) -> BreakingGateDecision {
+    let distinct_groups: HashSet<&str> = parent_groups
+        .iter()
+        .map(|group| group.trim())
+        .filter(|group| !group.is_empty())
+        .collect();
+    if distinct_groups.len() >= 2 {
         return BreakingGateDecision::PublishImmediately {
             reason: "multiple independent parent groups corroborate the event".to_string(),
         };
     }
-    if cluster
-        .outlet_types
-        .contains(&OutletType::OfficialPrimary)
-    {
+    if outlet_types.contains(&OutletType::OfficialPrimary) {
         return BreakingGateDecision::PublishImmediately {
             reason: "official primary source record present".to_string(),
         };
@@ -434,7 +468,7 @@ pub fn compute_framing_divergence(
                 continue;
             }
             let similarity = cosine_similarity(vector_i, vector_j);
-            let divergence = (1.0 - similarity).clamp(0.0, 1.0);
+            let divergence = (1.0 - similarity).clamp(0.0, 2.0);
             if divergence > max_divergence {
                 max_divergence = divergence;
             }
@@ -590,8 +624,8 @@ pub async fn synthesize_story_card(
     let headline_neutral = current.headline;
     let summary_60w = current.summary;
     let neutralizer_applied = current.applied;
-    let topic_id = (cluster.cluster_id % 256) as u8;
-    let controversy_id = (cluster.cluster_id % 65_536) as u16;
+    let topic_id = (cluster.cluster_id % (MAX_TOPICS as u64)) as u8;
+    let controversy_id: u16 = 0;
 
     let card = StoryCard {
         story_id: cluster.cluster_id,
@@ -654,13 +688,42 @@ fn neutralize_and_verify(
         config.min_words,
         config.max_words,
     );
-    let numeric_result = verify_numeric_fidelity(&summary_result.text, source_texts);
+    let numeric_result = verify_draft_numeric_fidelity(
+        &headline_result.text,
+        &summary_result.text,
+        source_texts,
+    );
     NeutralizedDraft {
         headline: headline_result.text,
         summary: summary_result.text,
         applied,
         word_result,
         numeric_result,
+    }
+}
+
+/// Verifies 100% verbatim numeric fidelity on both the headline and the 60-word summary,
+/// merging ungrounded tokens in deterministic encounter order without duplicates.
+fn verify_draft_numeric_fidelity(
+    headline: &str,
+    summary: &str,
+    source_texts: &[&str],
+) -> Result<(), Vec<String>> {
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+    for text in [headline, summary] {
+        if let Err(tokens) = verify_numeric_fidelity(text, source_texts) {
+            for token in tokens {
+                if seen.insert(token.clone()) {
+                    missing.push(token);
+                }
+            }
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
     }
 }
 
@@ -734,7 +797,7 @@ fn build_repair_prompt(
         Err(missing) => missing.join(", "),
     };
     format!(
-        "The previous draft failed deterministic verification.\nWord count: {word_count} (required {min}-{max} words inclusive).\nUngrounded numeric tokens: {missing_text}.\nPrevious headline: {headline}\nPrevious summary: {summary}\nClaim matrix JSON: {claim_matrix_json}\nSource articles:\n{source_sections}\nRewrite the story card now. Return ONLY a JSON object with keys \"headline_neutral\" and \"summary_60w\". The summary must be {min}-{max} words, must use ONLY numbers verbatim from the source articles, must use neutral verbs, and must avoid all ideological labels.",
+        "The previous draft failed deterministic verification.\nWord count: {word_count} (required {min}-{max} words inclusive).\nUngrounded numeric tokens: {missing_text}.\nPrevious headline: {headline}\nPrevious summary: {summary}\nClaim matrix JSON: {claim_matrix_json}\nSource articles:\n{source_sections}\nRewrite the story card now. Return ONLY a JSON object with keys \"headline_neutral\" and \"summary_60w\". BOTH headline_neutral and summary_60w must use ONLY numbers verbatim from the source articles. The summary must be {min}-{max} words, must use neutral verbs, and must avoid all ideological labels.",
         min = config.min_words,
         max = config.max_words,
         headline = current.headline,
@@ -1351,6 +1414,158 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn breaking_gate_holds_duplicate_sister_parent_groups() {
+        let cluster = make_cluster(
+            vec![
+                raw_article(
+                    "the_hindu_national",
+                    "https://example.com/sister-a",
+                    1_000,
+                    "Sister outlet report",
+                    "Body",
+                ),
+                raw_article(
+                    "the_hindu_blr",
+                    "https://example.com/sister-b",
+                    1_030,
+                    "Sister outlet report",
+                    "Body",
+                ),
+            ],
+            vec!["grp_hindu".to_string(), "grp_hindu".to_string()],
+            vec![OutletType::NationalDaily, OutletType::NationalDaily],
+            "IN",
+            1_030,
+        );
+        assert_eq!(
+            evaluate_breaking_gate(
+                &cluster,
+                VerificationTier::Developing,
+                1_060,
+                &BreakingGateConfig::default()
+            ),
+            BreakingGateDecision::Hold { remaining_secs: 120 }
+        );
+    }
+
+    #[tokio::test]
+    async fn stage02_score_event_cluster_uses_collapsed_sister_coverage_for_breaking_hold() {
+        let cluster = make_cluster(
+            vec![
+                raw_article(
+                    "the_hindu_national",
+                    "https://example.com/sister-a",
+                    1_800_000_000,
+                    "Sister outlet report",
+                    "Body",
+                ),
+                raw_article(
+                    "the_hindu_blr",
+                    "https://example.com/sister-b",
+                    1_800_000_010,
+                    "Sister outlet report",
+                    "Body",
+                ),
+            ],
+            vec!["grp_hindu".to_string(), "grp_hindu".to_string()],
+            vec![OutletType::NationalDaily, OutletType::NationalDaily],
+            "IN",
+            1_800_000_010,
+        );
+        let masker = masker();
+        let llm = MockLlm::from_values(vec![rubric_json(8.0, 8.0, "Enacted", 8.0)]);
+        let config = SynthesisConfig::default();
+        let sources = sources();
+        let ownership = ownership();
+        let params = ScoringParams::default();
+        let gate_config = BreakingGateConfig::default();
+        let context = Stage02Context {
+            sources: &sources,
+            ownership: &ownership,
+            params: &params,
+            gate_config: &gate_config,
+            now_unix: 1_800_000_060,
+        };
+
+        let (scored, _audit) =
+            score_event_cluster(&cluster, &masker, &llm, &config, &context)
+                .await
+                .expect("stage 02 scoring succeeds");
+        assert!(scored.flags.contains(&ScoreFlag::BreakingHold));
+    }
+
+    #[tokio::test]
+    async fn stage03_hallucinated_headline_number_triggers_repair_and_exhausts() {
+        let cluster = stage03_cluster();
+        let scored = scored_with_tier(cluster.cluster_id, VerificationTier::Verified);
+        let llm = MockLlm::from_values(vec![
+            claim_matrix_value(Vec::new()),
+            draft_value("RBI cuts repo rate by 45 bps", GROUNDED_SUMMARY),
+            draft_value("RBI cuts repo rate by 45 bps", GROUNDED_SUMMARY),
+            draft_value("RBI cuts repo rate by 45 bps", GROUNDED_SUMMARY),
+        ]);
+        let config = SynthesisConfig::default();
+        let neutralizer = neutralizer();
+        let embedder = HashProjectionEmbedder::default();
+        let sources = sources();
+        let context = SynthesisContext {
+            sources: &sources,
+            llm: &llm,
+            embedder: &embedder,
+            neutralizer: &neutralizer,
+            config: &config,
+            now_unix: 1_800_001_000,
+        };
+
+        let err = synthesize_story_card(&cluster, &scored, &context)
+            .await
+            .unwrap_err();
+        match err {
+            SynthesizeError::NumericFidelityExhausted { missing } => {
+                assert_eq!(missing, vec!["45".to_string()]);
+            }
+            other => panic!("expected NumericFidelityExhausted, got {other}"),
+        }
+        let requests = llm.requests();
+        assert_eq!(requests.len(), 4);
+        let repair_prompt = combined_prompt(&requests[2]);
+        assert!(repair_prompt.contains("Ungrounded numeric tokens: 45"));
+        assert!(repair_prompt.contains(
+            "BOTH headline_neutral and summary_60w must use ONLY numbers verbatim from the source articles."
+        ));
+    }
+
+    #[tokio::test]
+    async fn stage03_topic_id_respects_max_topics_and_defaults_controversy_zero() {
+        let mut cluster = stage03_cluster();
+        cluster.cluster_id = 130;
+        let scored = scored_with_tier(cluster.cluster_id, VerificationTier::Verified);
+        let llm = MockLlm::from_values(vec![
+            claim_matrix_value(Vec::new()),
+            draft_value("RBI cuts repo rate by 25 bps", GROUNDED_SUMMARY),
+        ]);
+        let config = SynthesisConfig::default();
+        let neutralizer = neutralizer();
+        let embedder = HashProjectionEmbedder::default();
+        let sources = sources();
+        let context = SynthesisContext {
+            sources: &sources,
+            llm: &llm,
+            embedder: &embedder,
+            neutralizer: &neutralizer,
+            config: &config,
+            now_unix: 1_800_001_000,
+        };
+
+        let (card, _audit) = synthesize_story_card(&cluster, &scored, &context)
+            .await
+            .expect("synthesis succeeds");
+        assert_eq!(card.topic_id, (130_u64 % MAX_TOPICS as u64) as u8);
+        assert!((card.topic_id as usize) < MAX_TOPICS);
+        assert_eq!(card.controversy_id, 0);
+    }
+
     #[tokio::test]
     async fn stage03_repairs_hallucinated_number_then_passes_lint() {
         let cluster = stage03_cluster();
@@ -1744,6 +1959,12 @@ mod tests {
                 "A LEFT-WING, far-right liberal conservative right-wing and far-left take on left-wingish ideas"
             ),
             "A , and take on left-wingish ideas"
+        );
+        assert_eq!(
+            strip_banned_ideological_labels(
+                "far left FAR RIGHT Left Wing right wing leftist rightist framing"
+            ),
+            "framing"
         );
         assert_eq!(
             strip_banned_ideological_labels("Neutral factual framing only"),
