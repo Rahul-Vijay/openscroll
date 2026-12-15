@@ -331,6 +331,206 @@
       "aliases": [
         "far-left"
       ]
+    },
+    {
+      "canonical_id": "bsp",
+      "category": "party",
+      "aliases": [
+        "BSP",
+        "Bahujan Samaj Party"
+      ]
+    },
+    {
+      "canonical_id": "jds",
+      "category": "party",
+      "aliases": [
+        "JD(S)",
+        "Janata Dal (Secular)"
+      ]
+    },
+    {
+      "canonical_id": "narendra_modi",
+      "category": "leader",
+      "aliases": [
+        "Narendra Modi",
+        "PM Modi",
+        "Modi"
+      ]
+    },
+    {
+      "canonical_id": "amit_shah",
+      "category": "leader",
+      "aliases": [
+        "Amit Shah"
+      ]
+    },
+    {
+      "canonical_id": "rahul_gandhi",
+      "category": "leader",
+      "aliases": [
+        "Rahul Gandhi"
+      ]
+    },
+    {
+      "canonical_id": "mallikarjun_kharge",
+      "category": "leader",
+      "aliases": [
+        "Mallikarjun Kharge",
+        "Kharge"
+      ]
+    },
+    {
+      "canonical_id": "piyush_goyal",
+      "category": "leader",
+      "aliases": [
+        "Piyush Goyal",
+        "Goyal"
+      ]
+    },
+    {
+      "canonical_id": "nirmala_sitharaman",
+      "category": "leader",
+      "aliases": [
+        "Nirmala Sitharaman",
+        "Sitharaman"
+      ]
+    },
+    {
+      "canonical_id": "s_jaishankar",
+      "category": "leader",
+      "aliases": [
+        "S. Jaishankar",
+        "S Jaishankar",
+        "Jaishankar"
+      ]
+    },
+    {
+      "canonical_id": "jairam_ramesh",
+      "category": "leader",
+      "aliases": [
+        "Jairam Ramesh"
+      ]
+    },
+    {
+      "canonical_id": "mamata_banerjee",
+      "category": "leader",
+      "aliases": [
+        "Mamata Banerjee"
+      ]
+    },
+    {
+      "canonical_id": "siddaramaiah",
+      "category": "leader",
+      "aliases": [
+        "Siddaramaiah"
+      ]
+    },
+    {
+      "canonical_id": "dk_shivakumar",
+      "category": "leader",
+      "aliases": [
+        "D.K. Shivakumar",
+        "DK Shivakumar",
+        "Shivakumar"
+      ]
+    },
+    {
+      "canonical_id": "mk_stalin",
+      "category": "leader",
+      "aliases": [
+        "M.K. Stalin",
+        "MK Stalin"
+      ]
+    },
+    {
+      "canonical_id": "yogi_adityanath",
+      "category": "leader",
+      "aliases": [
+        "Yogi Adityanath",
+        "Adityanath"
+      ]
+    },
+    {
+      "canonical_id": "arvind_kejriwal",
+      "category": "leader",
+      "aliases": [
+        "Arvind Kejriwal",
+        "Kejriwal"
+      ]
+    },
+    {
+      "canonical_id": "nitish_kumar",
+      "category": "leader",
+      "aliases": [
+        "Nitish Kumar"
+      ]
+    },
+    {
+      "canonical_id": "chandrababu_naidu",
+      "category": "leader",
+      "aliases": [
+        "Chandrababu Naidu",
+        "N. Chandrababu Naidu"
+      ]
+    },
+    {
+      "canonical_id": "akhilesh_yadav",
+      "category": "leader",
+      "aliases": [
+        "Akhilesh Yadav"
+      ]
+    },
+    {
+      "canonical_id": "donald_trump",
+      "category": "leader",
+      "aliases": [
+        "Donald Trump",
+        "Trump"
+      ]
+    },
+    {
+      "canonical_id": "xi_jinping",
+      "category": "leader",
+      "aliases": [
+        "Xi Jinping"
+      ]
+    },
+    {
+      "canonical_id": "emmanuel_macron",
+      "category": "leader",
+      "aliases": [
+        "Emmanuel Macron",
+        "Macron"
+      ]
+    },
+    {
+      "canonical_id": "anwar_ibrahim",
+      "category": "leader",
+      "aliases": [
+        "Anwar Ibrahim"
+      ]
+    },
+    {
+      "canonical_id": "prabowo_subianto",
+      "category": "leader",
+      "aliases": [
+        "Prabowo Subianto",
+        "Prabowo"
+      ]
+    },
+    {
+      "canonical_id": "lawrence_wong",
+      "category": "leader",
+      "aliases": [
+        "Lawrence Wong"
+      ]
+    },
+    {
+      "canonical_id": "to_lam",
+      "category": "leader",
+      "aliases": [
+        "To Lam"
+      ]
     }
   ]
 }

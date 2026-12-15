@@ -481,9 +481,9 @@ mod tests {
     #[test]
     fn loads_public_registry_and_masks_coreferenced_aliases() {
         let masker = masker();
-        assert_eq!(masker.len(), 44);
+        assert_eq!(masker.len(), 70);
         assert!(!masker.is_empty());
-        assert_eq!(masker.rules.len(), 66);
+        assert_eq!(masker.rules.len(), 110);
 
         let input = "Bharatiya Janata Party said the Indian National Congress and NDA reacted. BJP's Channel NewsAsia report quoted CNA and Reuters.";
         let result = masker.mask(input);
@@ -838,6 +838,70 @@ mod tests {
         assert_eq!(result.masked_text, "BJP and INC");
         assert!(result.spans.is_empty());
         assert!(result.legend.is_empty());
+    }
+
+    #[test]
+    fn public_registry_masks_political_leaders_parties_and_outlets_together() {
+        let masker = masker();
+        let input = "PM Modi and Donald Trump sign trade deal while Amit Shah targets SP and Congress in The Hindu";
+        let result = masker.mask(input);
+
+        assert_eq!(
+            result.masked_text,
+            "[LEADER_1] and [LEADER_2] sign trade deal while [LEADER_3] targets [PARTY_1] and [PARTY_2] in [OUTLET_A]"
+        );
+        assert_spans_slice_exactly(input, &result.spans);
+        assert_eq!(result.spans.len(), 6);
+        for span in &result.spans {
+            assert!(
+                !result.masked_text.contains(&span.matched),
+                "raw alias '{}' leaked into masked text",
+                span.matched
+            );
+        }
+        for raw in [
+            "PM Modi",
+            "Donald Trump",
+            "Amit Shah",
+            "SP",
+            "Congress",
+            "The Hindu",
+        ] {
+            assert!(
+                !result.masked_text.contains(raw),
+                "raw alias '{raw}' leaked into masked text"
+            );
+        }
+        assert!(result.legend.iter().any(|binding| {
+            binding.placeholder == "[LEADER_1]"
+                && binding.canonical_id == "narendra_modi"
+                && binding.category == EntityCategory::Leader
+        }));
+        assert!(result.legend.iter().any(|binding| {
+            binding.placeholder == "[LEADER_2]"
+                && binding.canonical_id == "donald_trump"
+                && binding.category == EntityCategory::Leader
+        }));
+        assert!(result.legend.iter().any(|binding| {
+            binding.placeholder == "[LEADER_3]"
+                && binding.canonical_id == "amit_shah"
+                && binding.category == EntityCategory::Leader
+        }));
+        assert!(result.legend.iter().any(|binding| {
+            binding.placeholder == "[PARTY_1]"
+                && binding.canonical_id == "sp"
+                && binding.category == EntityCategory::Party
+        }));
+        assert!(result.legend.iter().any(|binding| {
+            binding.placeholder == "[PARTY_2]"
+                && binding.canonical_id == "inc"
+                && binding.category == EntityCategory::Party
+        }));
+        assert!(result.legend.iter().any(|binding| {
+            binding.placeholder == "[OUTLET_A]"
+                && binding.canonical_id == "the_hindu"
+                && binding.category == EntityCategory::Outlet
+        }));
     }
 
     #[test]

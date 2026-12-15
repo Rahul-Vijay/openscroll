@@ -52,7 +52,7 @@ sources:
     outlet_type: regional_local
     region_id: IN-KA-BLR
     lang: en
-    rss_url: https://www.deccanherald.com/city/bengaluru.rss
+    rss_url: https://www.deccanherald.com/stories.rss
 
   - id: the_hindu_blr
     name: The Hindu (Bengaluru)
@@ -68,7 +68,7 @@ sources:
     outlet_type: regional_local
     region_id: IN-AS
     lang: en
-    rss_url: https://assamtribune.com/rss
+    rss_url: https://assamtribune.com/feed
 
   # --- Southeast Asia ---
   - id: cna_asia
