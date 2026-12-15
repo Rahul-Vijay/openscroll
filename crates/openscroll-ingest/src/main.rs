@@ -2,13 +2,26 @@
 //! RSS/HTML crawl → MinHash wire dedup → Multilingual clustering → Objective scoring → Grounded 60w synthesis.
 
 use mimalloc::MiMalloc;
+use openscroll_core::contracts::RawArticle;
+use openscroll_core::geo::GeoNormalizer;
 use openscroll_core::lint::verify_numeric_fidelity;
+use openscroll_core::masker::EntityMasker;
 use openscroll_core::minhash::{DEFAULT_SHINGLE_WORDS, DEFAULT_WIRE_JACCARD_MIN, MinHashSig};
+use openscroll_core::registry::{OwnershipGraph, SourceRegistry};
 use openscroll_core::scoring::{
     ActionClass, ClusterScoreInput, OutletType, ScoringParams, score_cluster,
 };
+use openscroll_core::storyline::StorylineConfig;
+use openscroll_ingest::cluster::ClusterConfig;
 use openscroll_ingest::dedup::{DedupDecision, WireDedupIndex, WireDoc};
+use openscroll_ingest::embed::HashProjectionEmbedder;
 use openscroll_ingest::html::HtmlExtractor;
+use openscroll_ingest::pipeline::{Stage01ArticleOutcome, Stage01Pipeline};
+
+const SOURCES_YAML: &str = include_str!("../../../registries/sources.yaml");
+const OWNERSHIP_JSON: &str = include_str!("../../../registries/ownership_graph.json");
+const GEO_JSON: &str = include_str!("../../../registries/geo_aliases.json");
+const MASK_JSON: &str = include_str!("../../../registries/entity_mask_dict.json");
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -22,9 +35,12 @@ fn main() {
         println!("\nOPTIONS:");
         println!("  --smoke-test, --help, -h");
         println!("\nPIPELINE MODULES:");
-        println!("  feed  Async RSS 2.0 / Atom / RSS 1.0 poller with conditional GET and retries");
-        println!("  html  Streaming lol_html main-body & citation extractor with bumpalo arena");
-        println!("  dedup 32-band × 4-row MinHash LSH wire-copy deduplication pipeline");
+        println!("  feed     Async RSS 2.0 / Atom / RSS 1.0 poller with conditional GET and retries");
+        println!("  html     Streaming lol_html main-body & citation extractor with bumpalo arena");
+        println!("  dedup    32-band × 4-row MinHash LSH wire-copy deduplication pipeline");
+        println!("  embed    In-process ONNX BGE-M3 (ort + tokenizers) and offline hash embedders");
+        println!("  cluster  usearch I8/B1 HNSW event clustering with Δt ≤ 36h and NER merge guard");
+        println!("  pipeline End-to-end Stage 01 dedup → NER/geo → embed → HNSW → storyline worker");
         return;
     }
 
@@ -78,12 +94,64 @@ fn main() {
         "RBI cut the repo rate by 25 bps to 6.00%, revising home loan EMIs and bank FD yields.";
     let lint_ok = verify_numeric_fidelity(summary, &[wire_a]).is_ok();
 
+    let stage01_ok = (|| -> Option<bool> {
+        let sources = SourceRegistry::from_yaml_str(SOURCES_YAML).ok()?;
+        let ownership = OwnershipGraph::from_json_str(OWNERSHIP_JSON).ok()?;
+        let geo = GeoNormalizer::from_json_str(GEO_JSON).ok()?;
+        let masker = EntityMasker::from_json_str(MASK_JSON).ok()?;
+        let mut pipeline = Stage01Pipeline::new(
+            sources,
+            ownership,
+            geo,
+            masker,
+            HashProjectionEmbedder::new(256),
+            ClusterConfig {
+                dims: 256,
+                ..ClusterConfig::default()
+            },
+            StorylineConfig::default(),
+        )
+        .ok()?;
+        let a = RawArticle {
+            article_id: RawArticle::compute_id("rbi_press", "https://rbi.org.in/smoke-1"),
+            source_id: "rbi_press".to_string(),
+            url: "https://rbi.org.in/smoke-1".to_string(),
+            lang: "en".to_string(),
+            published_at: 1_766_000_000,
+            title: "RBI cuts repo rate by 25 bps to 6.00%".to_string(),
+            body_text: wire_a.to_string(),
+            citations: Vec::new(),
+        };
+        let b = RawArticle {
+            article_id: RawArticle::compute_id("indian_express_india", "https://ie.example/smoke-2"),
+            source_id: "indian_express_india".to_string(),
+            url: "https://ie.example/smoke-2".to_string(),
+            lang: "en".to_string(),
+            published_at: 1_766_000_300,
+            title: "RBI cuts repo rate by 25 bps to 6.00%".to_string(),
+            body_text: wire_b.to_string(),
+            citations: Vec::new(),
+        };
+        let first_ok = matches!(
+            pipeline.ingest_article(a).ok()?,
+            Stage01ArticleOutcome::Clustered { .. }
+        );
+        let second_ok = matches!(
+            pipeline.ingest_article(b).ok()?,
+            Stage01ArticleOutcome::CollapsedWireCopy { .. }
+        );
+        let decisions = pipeline.sync_storylines().ok()?;
+        Some(first_ok && second_ok && decisions.len() == 1 && pipeline.storylines().len() == 1)
+    })()
+    .unwrap_or(false);
+
     println!(
-        "openscroll-ingest smoke check: wire_jaccard={:.2} (dup={}) | lsh_dedup={} | html_extract={} | s_obj={:.2} ({:?}) | numeric_lint={}",
+        "openscroll-ingest smoke check: wire_jaccard={:.2} (dup={}) | lsh_dedup={} | html_extract={} | stage01_pipeline={} | s_obj={:.2} ({:?}) | numeric_lint={}",
         sig_a.jaccard(&sig_b),
         sig_a.is_wire_duplicate(&sig_b, DEFAULT_WIRE_JACCARD_MIN),
         if dedup_ok { "PASS" } else { "FAIL" },
         if html_ok { "PASS" } else { "FAIL" },
+        if stage01_ok { "PASS" } else { "FAIL" },
         scored.s_obj,
         scored.verification_tier,
         if lint_ok { "PASS" } else { "FAIL" }

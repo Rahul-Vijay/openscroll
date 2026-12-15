@@ -208,6 +208,16 @@ impl EventClusterer {
         self.clusters.get(&cluster_id)
     }
 
+    /// Increments `wire_collapsed_count` on an active cluster when a syndicated copy collapses.
+    #[inline]
+    pub fn record_wire_collapse(&mut self, cluster_id: u64, delta: u32) -> bool {
+        let Some(cluster) = self.clusters.get_mut(&cluster_id) else {
+            return false;
+        };
+        cluster.wire_collapsed_count = cluster.wire_collapsed_count.saturating_add(delta);
+        true
+    }
+
     /// Ingests one article, merging it into the best qualifying cluster or creating a new one.
     pub fn ingest(&mut self, mut input: ClusterArticleInput) -> Result<ClusterDecision, ClusterError> {
         let dims = self.config.dims;
